@@ -1,6 +1,8 @@
-# Plan: rolling-lookback nested portfolio as a robustness check
+# Plans: (A) rolling-lookback nested portfolio, (B) SearchCast-style forecast family
 
-Status: **plan only, not implemented.**
+Status: **plans only, nothing implemented.** Part A is §1-§10, part B is §B1-§B10.
+
+# Part A: rolling-lookback nested portfolio as a robustness check
 
 ## 1. Goal
 
@@ -296,3 +298,257 @@ Run the full test suite after each step; check one synthetic run end to end
 - Bootstrap block length and number of resamples (proposal: block = `test`
   bars, 2000 resamples, seed fixed in the config).
 - Whether the turnover warning threshold (1.5x) should be configurable.
+
+---
+
+# Part B: a SearchCast-style linear forecaster as a new family
+
+Source: <https://github.com/SakanaAI/SearchCast> (Apache-2.0), paper
+"How Good Can Linear Models Be for Time-Series Forecasting?" (arXiv
+2606.27282). Read: README, `optuna_ridge.py`, `requirements.txt`. **Not
+read:** the paper and project page (blocked by this environment's network),
+so its benchmark numbers are unverified here and must be checked before
+step B9.5.
+
+## B1. What SearchCast is
+
+- **Not** an LLM, a neural net or a pretrained model. It is closed-form
+  **ridge regression on the last `lookback` values of each series**,
+  predicting up to 720 steps ahead (point forecasts only, no distribution).
+- The "search" is **Optuna (TPE) over the preprocessing and
+  hyperparameters**: lookback 32-2048, a local/global normalisation mix
+  (`local_ratio`), scaler (mean/std or median/IQR), input noise
+  augmentation (none / Gaussian in time / FFT amplitude-phase), and the
+  ridge alpha from a log grid. Selection is on a validation split; the test
+  split is not used in the search.
+- Claim (repo tagline): "Ridge regression, with its preprocessing tuned,
+  matches the deep models", on ETT, weather and exchange-rate benchmarks.
+  No trading data, no P&L or Sharpe.
+- Code form: a single script (`python optuna_ridge.py --input_csv ...`),
+  not an importable library; needs `torch`, `optuna`, `scikit-learn`; the
+  batched solver calls `torch.cuda.mem_get_info` unconditionally, so the
+  default path likely needs a GPU. One commit, no releases.
+
+## B2. Does it make sense here?
+
+**As a dependency or a drop-in: no.** **As one idea, re-implemented inside
+the existing forecast machinery: yes, as a cheap, clearly-scoped
+experiment**, with low prior expectations on daily ETFs.
+
+Reasons:
+
+1. **Objective mismatch.** SearchCast minimises MSE of future *levels* on
+   smooth, seasonal, high-SNR series (temperature, load). For a price, the
+   MSE-optimal linear forecast of the level is essentially the last value
+   (on the exchange-rate benchmark, naive persistence is famously hard to
+   beat). That forecast has no trading content. What we need is the sign and
+   size of the next *return* in units of its volatility, which is exactly
+   the target the existing `forecast` channel already uses.
+2. **SNR.** The repo's own forecast notes (`strategy.py`, "The forecast
+   channels") work this out: a daily trend has a per-bar IC around 0.02, a
+   coefficient needs ~10,000 bars to be told from zero, and with the
+   forecast-to-position gain (~40) coefficient noise *is* position noise.
+   SearchCast's lookbacks of 32-2048 free coefficients would turn that into
+   churn. Any version here must use strong shrinkage and few lags.
+3. **Hidden search = uncounted trials.** Running Optuna inside each
+   walk-forward window would be a second optimiser whose trials PBO, the
+   Deflated Sharpe and the Reality Check never see. Every tuned knob must
+   instead be a grid parameter of the template, optimised by the existing
+   walk-forward (`param_grid_for`), so it is charged for.
+4. **Overlap with what exists.** `online_forecast` is already a ridge
+   regression (discounted, toward a prior, refit every bar) on
+   volatility-normalised trend kernels. What SearchCast would add is only a
+   **free autoregressive lag structure** (raw lagged returns, chosen
+   lookback and shrinkage) instead of the fixed kernel features. That is a
+   legitimate, distinct hypothesis (short-horizon autocorrelation patterns
+   that a smooth kernel cannot represent), most plausible on spreads and
+   intraday bars, least on daily ETFs.
+5. **Pieces that do not carry over:**
+   - Gaussian input-noise augmentation on a linear model is, in
+     expectation, the same as a larger ridge penalty (Bishop 1995), so the
+     penalty grid already covers it.
+   - FFT augmentation and multi-hundred-step horizons have no use for a
+     one-bar-ahead position.
+   - Level normalisation (subtracting a window mean) would remove drift;
+     the repo builds everything on price *differences* so spreads that
+     cross zero work. Keep that.
+
+## B3. Cleanest way to add it
+
+A **new forecast channel type** that reuses the forecast pipeline end to
+end and changes only the feature matrix, plus a **new family** in
+`generator.FAMILIES`. No new dependency, no new engine path.
+
+Why this is the cleanest:
+
+- `FORECAST_CHANNELS` is already wired through every layer: the stance
+  entry (`strategy.py:3445`), warm-up (`walkforward.py:86`), the empty grid
+  (`generator.param_grid_for`), live trading (`live.py:260`) and
+  `forecast_diagnostics`. A new member inherits all of it.
+- The target `y_t`, the causal rule (`s <= t - 2`), the discounted ridge
+  `_fc_ridge_fast` (numba), the position mapping (`SR_FULL`) and the
+  no-trade buffer (`FC_BUFFER`) are exactly what an AR forecaster needs.
+- The exact-window property (`forecast_warmup` bars reproduce a
+  full-history run) holds if the new features are exact-window too, which
+  lagged, sigma-normalised differences are.
+
+## B4. Design of the `forecast_ar` channel
+
+Name: `forecast_ar`, short `far`. In `strategy.py`:
+
+- **Features** (one column per lag `k = 0..ar_lags-1`):
+  `x_k(t) = (C[t-k] - C[t-k-1]) / sigma_t`, clipped to ±4, with `sigma_t`
+  the existing `_fc_sigma_fast(c, SIGMA_N)`. This is SearchCast's local
+  normalisation (divide by the window's own scale) on differences.
+  Optionally (switch, default off) add an intercept column; off by default
+  because a free intercept on daily data is a learned drift bet.
+- **Target, causality, solver:** unchanged (`_forecast_features`' `y`,
+  `_fc_ridge_fast` over `FC_MEMORY` pairs with discount `FC_HORIZON`).
+- **Prior:** `beta0 = 0` for every lag, precision `ar_lambda` pseudo-bars
+  (the ridge alpha). No fixed coefficients.
+- **Direction logic:** only `learned` is meaningful (there is no trend
+  prior to keep or drop). Validate in `StrategyTemplate.__post_init__`:
+  `forecast_ar` requires `direction_logic == "learned"` and the `stance`
+  entry (the latter already enforced for all forecast channels).
+  - Considered: a `trend` variant = AR lags plus the `SLOW` kernel fixed at
+    `B_TREND`. Deferred to B10; it mixes two hypotheses in one trial.
+- **Position and buffer:** unchanged.
+- **Warm-up:** `forecast_warmup("forecast_ar", ...)` =
+  `SIGMA_N + ar_lags + 2 + FC_MEMORY`, plus `FC_SETTLE` in
+  `walkforward.warmup_bars` as for the other forecast channels. Because
+  `ar_lags` is a grid parameter, the warm-up must read it from the
+  template (today it depends only on channel type and direction): change
+  the signature to take the template (or `ar_lags`) and update the two
+  call sites. The grid's longest warm-up already governs the window start
+  (`optimize_window`), so no other change.
+- **Caching:** the `_cached` key must include `ar_lags` and `ar_lambda`.
+
+New `StrategyTemplate` fields: `ar_lags: int = 20`,
+`ar_lambda: float = 2500.0`. Ignored by every other channel.
+
+## B5. Grid (what replaces Optuna)
+
+In `generator.GRIDS`, following the `(default, finer, longer)` pattern:
+
+| param | default | wide adds | rationale |
+|---|---|---|---|
+| `ar_lags` | 5, 20 | 1, 2, 10, 40, 60 | a week to three months of daily lags; cap 60 (B7) |
+| `ar_lambda` | 2500, 10000 | 500, 1000, 50000 | prior sd 0.02 and 0.01 per lag (the repo's own scale); 500 = weak, 50000 = near zero |
+
+`param_grid_for`: for `forecast_ar` return `{"ar_lags": ..., "ar_lambda":
+...}` (today it returns `{}` for every forecast channel). Default lattice =
+4 trials per template; wide = 7 x 5 = 35. Both are counted by PBO / DSR /
+Reality Check like any other grid. Plateau selection works because both
+are ordered lattices.
+
+## B6. Family
+
+In `generator.FAMILIES`, a new entry and docstring line:
+
+```python
+"forecast_ar": dict(
+    direction_logics=["learned"],
+    channel_types=["forecast_ar"],
+    entry_styles=["stance"],
+    exit_styles=["channel"],      # placeholder, as in online_forecast (the stance has no exit)
+    regimes=[("er", "none")],
+    vol_filters=[False],
+    bias_filters=["none"],
+    sides=["both"],
+),
+```
+
+One template; the walk-forward searches lags x lambda.
+
+- **Not** added to `full` (excluded like the other forecast channels) and
+  **not** merged into `online_forecast`, so that family's registered
+  results and trial counts stay comparable.
+- `_SHORT["forecast_ar"] = "far"`; `CHANNEL_TYPES` / `FORECAST_CHANNELS`
+  gain it; `--family forecast_ar` comes for free from `choices=list(FAMILIES)`.
+- `--sides long_only/short_only` works through the existing
+  `forecast_stance`.
+
+## B7. Cost and numerics
+
+- `_fc_ridge_fast` re-solves a `d x d` system every bar over `FC_MEMORY`
+  pairs: roughly `T * (FC_MEMORY * d^2 + d^3)`. At `d = 60`, `T = 5000` that
+  is ~1e10 flops per run per grid point. Acceptable with numba, but measure
+  it first (step B9.1). `d = 250` would be ~17x worse per bar and is
+  excluded from the grid.
+- If too slow: (a) refit every `k` bars and hold the coefficients between
+  (keeps causality; changes results, so it becomes part of the design and
+  must be the same in live), or (b) a rank-one rolling update of `X'WX`
+  re-anchored window by window to keep the exact-window property. Prefer
+  (a) for simplicity if needed.
+- Ill-conditioning is not a concern at these penalties (the prior
+  precision is added to the diagonal).
+
+## B8. Tests (`tests/test_forecast.py`, `tests/test_templates.py`)
+
+1. Causality: changing bars after `t` does not change the position at `t`
+   (same test as the existing forecast channels, parametrised).
+2. Exact warm-up: a run started `forecast_warmup + FC_SETTLE` bars before a
+   window matches the full-history run on that window to the last digits.
+3. Recovery: on a synthetic AR(2) return process with a known IC (e.g.
+   0.15 at lag 2), the learned coefficients converge near the truth and
+   the position earns a positive Sharpe; on a random walk the mean
+   absolute position stays small at `ar_lambda = 2500` (shrinkage works).
+4. Very large `ar_lambda` -> position ~0 everywhere.
+5. Invariance: adding a constant to the series, or using a spread that
+   crosses zero, gives the same features and position.
+6. Template validation: `forecast_ar` with `trend`, or a non-stance entry,
+   raises.
+7. `param_grid_for` returns the two-parameter lattice; other forecast
+   channels still return `{}`.
+8. Family size and names (`generate_templates("forecast_ar")` -> 1
+   template, name contains `far`).
+9. Replay and live: a `forecast_ar` template round-trips through
+   `save_run` / `--replay` and `live.py` produces the same target as the
+   backtest on the last bar.
+
+## B9. Implementation and evaluation order
+
+1. Benchmark `_fc_ridge_fast` at `d = 5, 20, 60` on 5,000 bars; decide on
+   B7 (a) or not.
+2. `strategy.py`: channel constant, features, spec, warm-up signature,
+   template fields and validation; tests 1-6.
+3. `generator.py`: grid, `param_grid_for`, family, short name; tests 7-8.
+4. `walkforward.py` / `live.py` / `replay.py`: warm-up call sites and any
+   channel lists; test 9.
+5. **Read the paper** (allow the host, or the user provides it) and note
+   anything that changes B4/B5 (e.g. their best lookback/alpha ranges on
+   the exchange-rate set).
+6. **Pre-registered evaluation**, written into
+   `docs/forecast_ar_study.md` *before* running:
+   - development data: the usual SPY / TLT / GLD / USO 2016-2026, plus one
+     spread and one intraday series (where short-lag structure is
+     plausible);
+   - hold-out, run once at the end: 2007-2015 of the same ETFs and QQQ IWM
+     IEF SLV UNG FXE FXY FXB FXA (the hold-out named in `generator.py`);
+   - comparison: `forecast_ar` vs `online_forecast` (learned) vs buy & hold,
+     on the nested walk-forward Sharpe, with the bootstrap interval of the
+     difference; plus the daily-return correlation of `forecast_ar` with
+     the existing families (a weak but uncorrelated stream can still earn a
+     portfolio slot);
+   - **keep criterion:** on the hold-out, nested Sharpe above buy & hold on
+     at least half the series and not worse than `online_forecast`
+     (interval containing or above 0), **or** correlation below 0.3 to every
+     existing family with a positive nested Sharpe. Otherwise the channel
+     stays in the code as a switch (like `forecast_ctx`) but the family is
+     documented as "no edge found" and left out of default runs.
+7. README / `generator.py` docstring update with the outcome.
+
+## B10. Deferred / out of scope
+
+- Multi-step target (SearchCast's horizon grouping): `y` = mean of the next
+  `h` normalised returns. Smoother target, but overlapping labels need
+  `s <= t - h - 1` and a re-derived warm-up. A v2 switch if v1 shows
+  anything.
+- A `trend` variant (AR lags + fixed `SLOW` prior), and AR lags as extra
+  columns of `forecast_ctx`.
+- Cross-asset lags (other series as regressors): breaks the one-frame
+  template model.
+- Taking the SearchCast code or Optuna as a dependency: rejected (B2.3,
+  torch/GPU, not a library).
+- Interaction with part A: none, beyond adding candidates to the nested
+  selection when the family is run.
