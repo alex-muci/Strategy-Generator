@@ -690,6 +690,43 @@ def bootstrap_sharpe_pvalue(returns, n_boot: int = 2000, mean_block: float = 20.
     return dict(sharpe=float(obs * np.sqrt(per)), p_value=p, n_boot=n_boot)
 
 
+def bootstrap_sharpe_difference(a: pd.Series, b: pd.Series, n_boot: int = 2000, mean_block: float = 20.0,
+                                seed: int = 0, ci: float = 0.90) -> dict:
+    """Annualized Sharpe of `a` minus that of `b`, with a `ci` percentile
+    interval from a stationary block bootstrap of the PAIRED observations
+    (one set of resampled indices for both streams, so their correlation is
+    kept: two near-identical curves get a narrow interval around a small gap).
+
+    The two streams must cover the same bars. As for `bootstrap_sharpe_pvalue`
+    the observations are session returns on intraday data, so `mean_block`
+    counts observations (sessions there, bars on daily data). The point
+    estimate equals annualized_sharpe(a) - annualized_sharpe(b)."""
+    if not a.index.equals(b.index):
+        raise ValueError("bootstrap_sharpe_difference: the two streams must cover the same bars")
+    ra, per = observations(a)
+    rb, _ = observations(b)
+    ra, rb = np.asarray(ra, dtype=float), np.asarray(rb, dtype=float)
+
+    def sharpe_rows(x):
+        sd = x.std(axis=-1, ddof=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.where(sd > 0, x.mean(axis=-1) / sd, 0.0) * np.sqrt(per)
+
+    T = len(ra)
+    if T < 3:
+        return dict(diff=0.0, lo=0.0, hi=0.0, ci=ci, n_boot=0, mean_block=float(mean_block), n_obs=T)
+    diff = float(sharpe_rows(ra) - sharpe_rows(rb))
+    if n_boot < 1:
+        # no resamples (--n-boot 0): the gap is measured, its interval is not
+        return dict(diff=diff, lo=np.nan, hi=np.nan, ci=ci, n_boot=0, mean_block=float(mean_block), n_obs=T)
+    rng = np.random.default_rng(seed)
+    idx = stationary_bootstrap_indices(T, n_boot, mean_block, rng)
+    boot = sharpe_rows(ra[idx]) - sharpe_rows(rb[idx])
+    lo, hi = np.quantile(boot, [(1 - ci) / 2, 1 - (1 - ci) / 2])
+    return dict(diff=diff, lo=float(lo), hi=float(hi), ci=ci, n_boot=int(n_boot),
+                mean_block=float(mean_block), n_obs=T)
+
+
 def reality_check(returns_frame: pd.DataFrame, n_boot: int = 2000, mean_block: float = 20.0, seed: int = 0) -> dict:
     """White's (2000) Reality Check for data snooping across a FAMILY.
     H0: no strategy in the family beats a zero-return benchmark. The

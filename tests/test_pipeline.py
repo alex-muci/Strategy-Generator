@@ -59,10 +59,11 @@ from walkforward import (  # noqa: E402
 from robustness import (  # noqa: E402
     trial_returns, cpcv, cpcv_paths, cscv_pbo, deflated_sharpe_ratio, probabilistic_sharpe_ratio,
     bootstrap_sharpe_pvalue, reality_check, hrp_weights, stationary_bootstrap_indices,
-    min_backtest_length,
+    min_backtest_length, bootstrap_sharpe_difference,
 )
 from portfolio import (  # noqa: E402
     select_portfolio, walk_forward_portfolio, returns_frame, portfolio_weights,
+    _causal_filter, selection_turnover, turnover_per_reselection, selection_overlap, MIN_WINDOWS,
 )
 
 
@@ -1594,6 +1595,323 @@ class PortfolioTests(unittest.TestCase):
         res = self._fake_results(n_tpl=8)
         port = select_portfolio(res, min_sharpe=-1.0, max_strategies=3, method="cluster")
         self.assertLessEqual(len(port["selected"]), 3)
+
+
+class RollingLookbackTests(unittest.TestCase):
+    """The nested selection on a rolling lookback (`lookback_bars`): the
+    robustness check of how much the headline (expanding) selection depends
+    on old history. One difference only: the bars and windows it sees."""
+
+    W = 100        # bars per walk-forward test window in the fixtures
+    N_WIN = 10
+
+    def _idx(self):
+        return pd.bdate_range("2014-01-01", periods=self.W * self.N_WIN)
+
+    def _windows(self, idx, live=None, trades=5):
+        """Walk-forward windows tiling `idx` in blocks of W bars, shaped like
+        walkforward.walk_forward's: live ones carry IS/OOS stats, skipped ones not."""
+        out = []
+        for k in range(self.N_WIN):
+            w = dict(test_start=idx[k * self.W], test_end=idx[(k + 1) * self.W - 1])
+            if live is None or k in live:
+                n = trades[k] if isinstance(trades, (list, tuple)) else trades
+                w.update(skipped=False, params_changed=False,
+                         is_stats=dict(sharpe=1.0, total_return=0.04, n_bars=300),
+                         oos_stats=dict(sharpe=1.0, total_return=0.01, n_trades=n, n_bars=self.W))
+            else:
+                w.update(skipped=True)
+            out.append(w)
+        return out
+
+    def _pair(self, perturb_old=False):
+        """a = b + 0.001 a bar on the same noise: a has the higher Sharpe on
+        any stretch, and the two are perfectly correlated (one is picked).
+        `perturb_old` sinks a's first 500 bars: older than a 300-bar lookback
+        at the last two boundaries, inside the expanding one."""
+        idx = self._idx()
+        e = np.random.default_rng(3).normal(0.0, 0.01, len(idx))
+        a, b = e + 0.002, e + 0.001
+        if perturb_old:
+            a = a.copy()
+            a[:500] -= 0.004
+        return pd.DataFrame({"a": a, "b": b}, index=idx)
+
+    def _nested(self, rets, lookback=None, windows=None, **kw):
+        kw = dict(dict(min_history_windows=4, min_sharpe=0.0, max_strategies=1), **kw)
+        if windows is not None:
+            kw.update(windows=windows, min_trades=10, min_windows=MIN_WINDOWS)
+        return walk_forward_portfolio(rets, list(rets.index[::self.W]), lookback_bars=lookback, **kw)
+
+    @staticmethod
+    def _picks(nested):
+        return {s["period_start"]: s["selected"] for s in nested["selections"]}
+
+    # 1. / 2. the default is the expanding selection, and a lookback that never binds is too
+    def test_none_and_a_lookback_longer_than_the_history_are_the_expanding_selection(self):
+        res = PortfolioTests()._fake_results(n_tpl=6, T=1200, seed=4)
+        rets = returns_frame(res)
+        bounds = res["t0"]["boundaries"]
+        kw = dict(min_history_windows=3, min_sharpe=0.0, max_strategies=4, weighting="hrp")
+        base = walk_forward_portfolio(rets, bounds, **kw)
+        for nested in (walk_forward_portfolio(rets, bounds, lookback_bars=None, **kw),
+                       walk_forward_portfolio(rets, bounds, lookback_bars=len(rets), **kw),
+                       walk_forward_portfolio(rets, bounds, lookback_bars=10 * len(rets), **kw)):
+            pd.testing.assert_series_equal(nested["portfolio_returns"], base["portfolio_returns"], check_exact=True)
+            self.assertEqual(nested["sharpe"], base["sharpe"])
+            self.assertEqual([(s["period_start"], s["selected"], s["weights"]) for s in nested["selections"]],
+                             [(s["period_start"], s["selected"], s["weights"]) for s in base["selections"]])
+        self.assertIsNone(base["lookback_bars"])
+        self.assertEqual(walk_forward_portfolio(rets, bounds, lookback_bars=500, **kw)["lookback_bars"], 500)
+        # every entry says what history the choice saw: all of it, from the first OOS bar
+        for s in base["selections"]:
+            self.assertEqual(s["hist_start"], rets.index[0])
+            self.assertEqual(s["n_hist_bars"], len(rets.loc[: s["period_start"] - pd.Timedelta(nanoseconds=1)]))
+
+    def test_the_log_records_the_rolling_history_and_equals_expanding_until_it_binds(self):
+        rets = self._pair()
+        exp = self._nested(rets, min_history_windows=3)
+        rol = self._nested(rets, lookback=300, min_history_windows=3)
+        first_e, first_r = exp["selections"][0], rol["selections"][0]
+        # 300 bars of history at the first boundary: the lookback does not bind yet
+        self.assertEqual((first_r["n_hist_bars"], first_r["hist_start"]), (300, rets.index[0]))
+        self.assertEqual((first_e["selected"], first_e["weights"]), (first_r["selected"], first_r["weights"]))
+        for s in rol["selections"]:
+            self.assertEqual(s["n_hist_bars"], 300)
+            k = rets.index.get_loc(s["period_start"])
+            self.assertEqual(s["hist_start"], rets.index[k - 300])
+
+    # 3. causality of the lookback
+    def test_returns_older_than_the_lookback_do_not_move_the_rolling_choice(self):
+        clean, sunk = self._pair(), self._pair(perturb_old=True)
+        windows = {c: self._windows(clean.index) for c in clean.columns}
+        for w in (None, windows):
+            exp0, exp1 = self._picks(self._nested(clean, windows=w)), self._picks(self._nested(sunk, windows=w))
+            rol0, rol1 = (self._picks(self._nested(clean, 300, windows=w)),
+                          self._picks(self._nested(sunk, 300, windows=w)))
+            late = [clean.index[800], clean.index[900]]   # boundaries whose 300-bar lookback starts at bar 500 or later
+            for t in late:
+                self.assertEqual(rol0[t], ["a"])
+                self.assertEqual(rol1[t], rol0[t], "a return older than the lookback moved the rolling choice")
+                self.assertEqual(exp0[t], ["a"])
+                self.assertEqual(exp1[t], ["b"], "fixture: the old returns should matter to the expanding choice")
+
+    # 4. window evidence: only windows wholly inside the lookback count
+    def test_only_windows_wholly_inside_the_lookback_are_evidence(self):
+        idx = self._idx()
+        rng = np.random.default_rng(0)
+        rets = pd.DataFrame({c: rng.normal(0.0005, 0.005, len(idx)) for c in ("ok", "c", "old", "dead")}, index=idx)
+        rets.iloc[100, rets.columns.get_loc("dead")] = -1.5         # ruined long before any lookback
+        windows = dict(ok=self._windows(idx), c=self._windows(idx, trades=3),
+                       old=self._windows(idx, live=range(5)), dead=self._windows(idx))
+        start = idx[900]
+        full = rets.loc[: start - pd.Timedelta(nanoseconds=1)]
+        args = (list(rets.columns), windows, start, 10, MIN_WINDOWS, False, None)
+
+        def keep(lookback):
+            if lookback is None:
+                return _causal_filter(args[0], full, *args[1:])
+            hist = full.iloc[-lookback:]
+            return _causal_filter(args[0], hist, *args[1:], hist_start=hist.index[0], full_hist=full)
+
+        # expanding: 9 windows of evidence for each, 27 trades for c, 5 live windows for old
+        self.assertEqual(keep(None), ["ok", "c", "old"])
+        # 350 bars: windows 6-8 lie inside (9 trades for c); window 5 is half outside and does not count
+        self.assertEqual(keep(350), ["ok"])
+        # 400 bars: window 5 starts on the lookback's first bar and counts (12 trades for c)
+        self.assertEqual(keep(400), ["ok", "c"])
+        # an account closed before the lookback stays closed, though its lookback bars look fine
+        self.assertNotIn("dead", keep(350))
+        hist = full.iloc[-350:]
+        self.assertIn("dead", _causal_filter(["dead"], hist, *args[1:], hist_start=hist.index[0], full_hist=hist))
+
+    # 6. same bars as the headline, and its own ruin
+    def test_same_bars_as_the_headline_and_the_ruin_rule_is_its_own(self):
+        idx = self._idx()
+        e = np.random.default_rng(5).normal(0.0, 0.005, len(idx))
+        steady = e + 0.001
+        boom = e.copy()
+        boom[:600] += -0.003
+        boom[600:850] += 0.006           # the best recent record at the boundary of bar 800 ...
+        boom[850] = -1.5                 # ... and then it blows up inside that period
+        boom[851:] = 0.0
+        rets = pd.DataFrame({"steady": steady, "boom": boom}, index=idx)
+        exp, rol = self._nested(rets), self._nested(rets, 300)
+        self.assertTrue(rol["portfolio_returns"].index.equals(exp["portfolio_returns"].index))
+        self.assertEqual(rol["portfolio_returns"].index[0], exp["selections"][0]["period_start"])
+        self.assertEqual(self._picks(rol)[idx[800]], ["boom"])
+        self.assertEqual(self._picks(exp)[idx[800]], ["steady"])
+        # the rolling book is closed at the crash, the headline goes on untouched
+        self.assertTrue((rol["portfolio_returns"].loc[idx[851]:] == 0.0).all())
+        last = rol["selections"][-1]
+        self.assertEqual((last["period_start"], last["selected"], last.get("ruined")), (idx[900], [], True))
+        self.assertFalse(any(s.get("ruined") for s in exp["selections"]))
+        self.assertGreater(exp["portfolio_equity"].iloc[-1], 0.0)
+
+    def test_a_lookback_too_short_for_the_minimum_history_is_refused(self):
+        rets = self._pair()
+        for bad in (0, 59, 120.5, True):
+            with self.assertRaises(ValueError):
+                self._nested(rets, bad)
+        self.assertEqual(self._nested(rets, 60)["lookback_bars"], 60)
+
+    # 7. turnover and overlap of two books
+    def test_turnover_and_overlap_helpers(self):
+        self.assertEqual(selection_turnover({}, {}), 0.0)                                  # cash -> cash
+        self.assertEqual(selection_turnover({}, {"a": 0.5, "b": 0.5}), 1.0)                 # cash -> book
+        self.assertEqual(selection_turnover({"a": 1.0}, {}), 1.0)                           # book -> cash
+        self.assertEqual(selection_turnover({"a": 0.5, "b": 0.5}, {"a": 0.5, "b": 0.5}), 0.0)
+        self.assertEqual(selection_turnover({"a": 0.5, "b": 0.5}, {"c": 0.5, "d": 0.5}), 1.0)   # full replacement
+        self.assertAlmostEqual(selection_turnover({"a": 0.5, "b": 0.5}, {"a": 0.5, "c": 0.5}), 0.5)
+        self.assertAlmostEqual(selection_turnover({"a": 0.7, "b": 0.3}, {"a": 0.4, "b": 0.6}), 0.3)
+        t0, t1, t2 = (pd.Timestamp(x) for x in ("2020-01-01", "2020-04-01", "2020-07-01"))
+        sels = [dict(period_start=t2, selected=[], weights={}),           # out of order on purpose
+                dict(period_start=t0, selected=["a"], weights={"a": 1.0}),
+                dict(period_start=t1, selected=["a"], weights={"a": 1.0})]
+        self.assertEqual(turnover_per_reselection(sels), [0.0, 1.0])
+        self.assertEqual(turnover_per_reselection(sels[:1]), [])
+        self.assertEqual(selection_overlap([], []), 1.0)
+        self.assertEqual(selection_overlap(["a"], []), 0.0)
+        self.assertEqual(selection_overlap(["a", "b"], ["b", "a"]), 1.0)
+        self.assertAlmostEqual(selection_overlap(["a", "b"], ["b", "c"]), 1 / 3)
+
+    def test_the_sharpe_difference_bootstrap(self):
+        idx = pd.bdate_range("2015-01-01", periods=800)
+        rng = np.random.default_rng(1)
+        a = pd.Series(rng.normal(0.001, 0.01, 800), index=idx)
+        b = pd.Series(0.6 * a.to_numpy() + rng.normal(0.0, 0.006, 800), index=idx)
+        d = bootstrap_sharpe_difference(a, b, n_boot=300, mean_block=50, seed=0)
+        self.assertAlmostEqual(d["diff"], annualized_sharpe(a) - annualized_sharpe(b), places=12)
+        self.assertLess(d["lo"], d["diff"])
+        self.assertGreater(d["hi"], d["diff"])
+        self.assertEqual(d, bootstrap_sharpe_difference(a, b, n_boot=300, mean_block=50, seed=0))   # seeded
+        same = bootstrap_sharpe_difference(a, a.copy(), n_boot=100)
+        self.assertEqual((same["diff"], same["lo"], same["hi"]), (0.0, 0.0, 0.0))
+        with self.assertRaises(ValueError):
+            bootstrap_sharpe_difference(a, b.iloc[1:])
+        # no resamples (--n-boot 0): the gap is measured, its interval is undefined (it used to IndexError)
+        none = bootstrap_sharpe_difference(a, b, n_boot=0)
+        self.assertAlmostEqual(none["diff"], d["diff"], places=12)
+        self.assertTrue(np.isnan(none["lo"]) and np.isnan(none["hi"]))
+        self.assertEqual(none["n_boot"], 0)
+
+
+class RollingLookbackPipelineTests(unittest.TestCase):
+    """pipeline's side of the check: the flag, the feasibility guard, the
+    shared arguments and the diagnostics of the two selections."""
+
+    def setUp(self):
+        import pipeline as P
+        self.P = P
+        f = RollingLookbackTests()
+        self.rets = f._pair()
+        windows = f._windows(self.rets.index)
+        self.results = {c: dict(boundaries=list(self.rets.index[::f.W]), windows=windows) for c in self.rets.columns}
+
+    def _args(self, **over):
+        import argparse
+        a = dict(min_sharpe=0.0, max_strategies=1, corr_ceiling=0.6, select_method="greedy", weighting="equal",
+                 require_pardo=False, train=300, test=100, nested_lookback="train")
+        a.update(over)
+        return argparse.Namespace(**a)
+
+    def _quiet(self, fn, *a):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            out = fn(*a)
+        return out, buf.getvalue()
+
+    def test_parse_the_flag(self):
+        import argparse
+        P = self.P
+        self.assertEqual([P.parse_nested_lookback(v) for v in ("train", "OFF", " 250 ")], ["train", "off", 250])
+        for bad in ("0", "-3", "abc", "1.5"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                P.parse_nested_lookback(bad)
+        self.assertEqual(P.nested_lookback_bars(self._args()), 300)
+        self.assertEqual(P.nested_lookback_bars(self._args(nested_lookback=450)), 450)
+        self.assertIsNone(P.nested_lookback_bars(self._args(nested_lookback="off")))
+        self.assertIsNone(P.nested_lookback_bars(argparse.Namespace(train=300)))   # a caller without the flag
+
+    def test_the_rolling_check_shares_every_argument_of_the_headline(self):
+        from unittest import mock
+        P = self.P
+        with mock.patch.object(P, "select_portfolio", return_value={}):   # the static step needs full results
+            _, nested = P.build_portfolios(self.results, self.rets, self._args(max_strategies=2))
+        rolling, _ = self._quiet(P.build_rolling_nested, self.results, self.rets, self._args(max_strategies=2))
+        self.assertIsNone(nested["lookback_bars"])
+        self.assertEqual(rolling["lookback_bars"], 300)
+        kw = P._nested_kwargs(self.results, self._args(max_strategies=2))
+        direct = walk_forward_portfolio(self.rets, **kw, lookback_bars=300)
+        pd.testing.assert_series_equal(rolling["portfolio_returns"], direct["portfolio_returns"], check_exact=True)
+        pd.testing.assert_series_equal(nested["portfolio_returns"],
+                                       walk_forward_portfolio(self.rets, **kw)["portfolio_returns"], check_exact=True)
+
+    # 5. infeasible or off: no rolling curve
+    def test_an_infeasible_lookback_is_not_run_and_says_why(self):
+        P = self.P
+        for lookback, test in ((299, 100), (50, 10)):
+            out, printed = self._quiet(P.build_rolling_nested, self.results, self.rets,
+                                       self._args(nested_lookback=lookback, test=test))
+            self.assertIsNone(out)
+            self.assertIn("WARNING: rolling check not run", printed)
+            self.assertEqual(printed.strip(), "WARNING: " + P.nested_lookback_issue(lookback, test))
+        self.assertIn("cannot hold MIN_WINDOWS=3 test windows of 100 bars", P.nested_lookback_issue(299, 100))
+        self.assertIn("below the 60 bars", P.nested_lookback_issue(50, 10))
+        self.assertIsNone(P.nested_lookback_issue(300, 100))
+        self.assertIsNone(P.nested_lookback_issue(None, 100))
+        out, printed = self._quiet(P.build_rolling_nested, self.results, self.rets, self._args(nested_lookback="off"))
+        self.assertIsNone(out)
+        self.assertEqual(printed, "")
+
+    def test_diagnostics_of_two_identical_selections(self):
+        P = self.P
+        kw = P._nested_kwargs(self.results, self._args())
+        a = walk_forward_portfolio(self.rets, **kw)
+        b = walk_forward_portfolio(self.rets, **kw, lookback_bars=len(self.rets))
+        d = P.selection_diagnostics(a, b, test_bars=100, n_boot=100)
+        self.assertEqual((d["mean_overlap"], d["share_identical"]), (1.0, 1.0))
+        self.assertIsNone(d["first_divergence"])
+        self.assertIsNone(d["first_lookback_binds"])
+        self.assertEqual((d["sharpe_diff"]["diff"], d["sharpe_diff"]["lo"], d["sharpe_diff"]["hi"]), (0.0, 0.0, 0.0))
+        self.assertEqual(d["verdict"], "insensitive")
+        self.assertEqual(d["interpretation"], P.ROLLING_TEXT_INSENSITIVE)
+        self.assertAlmostEqual(d["corr"], 1.0)
+        self.assertFalse(d["turnover_warning"])
+        self.assertEqual(d["expanding"]["n_reselections"], len(a["selections"]))
+        self.assertEqual(d["expanding"]["sharpe"], d["rolling"]["sharpe"])
+
+    def test_diagnostics_of_two_different_selections(self):
+        P = self.P
+        f = RollingLookbackTests()
+        sunk = f._pair(perturb_old=True)
+        results = {c: dict(boundaries=list(sunk.index[::f.W]), windows=f._windows(sunk.index)) for c in sunk.columns}
+        kw = P._nested_kwargs(results, self._args())
+        a, b = walk_forward_portfolio(sunk, **kw), walk_forward_portfolio(sunk, **kw, lookback_bars=300)
+        d = P.selection_diagnostics(a, b, test_bars=100, n_boot=200)
+        starts = [p["period_start"] for p in d["periods"]]
+        self.assertEqual(starts, [s["period_start"] for s in a["selections"]])
+        per = {p["period_start"]: p for p in d["periods"]}
+        self.assertEqual((per[sunk.index[900]]["expanding"], per[sunk.index[900]]["rolling"]), (["b"], ["a"]))
+        self.assertEqual(per[sunk.index[900]]["overlap"], 0.0)
+        # the first boundary already has 400 bars of history: the 300-bar lookback binds at once
+        self.assertEqual(d["first_lookback_binds"], starts[0])
+        first_diff = next(p["period_start"] for p in d["periods"] if p["expanding"] != p["rolling"])
+        self.assertEqual(d["first_divergence"], first_diff)
+        self.assertTrue(np.isnan(d["periods"][0]["turnover_expanding"]))     # the first book is no re-selection
+        self.assertAlmostEqual(d["sharpe_diff"]["diff"], b["sharpe"] - a["sharpe"], places=12)
+        self.assertTrue(0.0 <= d["share_identical"] < 1.0)
+        self.assertEqual(d["lookback_bars"], 300)
+        text = {"insensitive": P.ROLLING_TEXT_INSENSITIVE, "rolling_better": P.ROLLING_TEXT_BETTER,
+                "rolling_worse": P.ROLLING_TEXT_WORSE}
+        self.assertEqual(d["interpretation"], text[d["verdict"]])
+        lo, hi = d["sharpe_diff"]["lo"], d["sharpe_diff"]["hi"]
+        self.assertEqual(d["verdict"], "rolling_better" if lo > 0 else "rolling_worse" if hi < 0 else "insensitive")
+        # without resamples the gap is not read either way
+        u = P.selection_diagnostics(a, b, test_bars=100, n_boot=0)
+        self.assertEqual((u["verdict"], u["interpretation"]), ("untested", P.ROLLING_TEXT_UNTESTED))
 
 
 class BugRegressionTests(unittest.TestCase):

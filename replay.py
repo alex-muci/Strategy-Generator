@@ -5,13 +5,15 @@ Replay a finished `main.py` run and write down what it traded.
 
 `main.py` ends with three headline curves -- the best template, the static
 portfolio and the nested walk-forward portfolio -- but keeps only their
-numbers: the trades behind them are counted in each walk-forward window and
+numbers (plus, when the rolling-lookback check ran, a fourth curve: the
+nested portfolio re-selected on a rolling lookback, `nested_rolling`): the
+trades behind them are counted in each walk-forward window and
 dropped (walkforward.py), and the orders that produced them were never kept.
 This module puts them back on the table, in two steps that stay out of the
 research path:
 
   1. `save_run` (called by main.py once the report is written) records what a
-     replay needs: every template with its per-window parameters, the two
+     replay needs: every template with its per-window parameters, the
      portfolios' selections and weights, the evaluation settings, the exact
      OHLC bars the run used (yfinance revises history; a replay on a fresh
      download is a different backtest) and the return series to check against.
@@ -28,7 +30,7 @@ series must equal the stored one to the last digit, the Sharpe must match,
 the trade count must match. `check.json` says so per target.
 
 Usage:
-  python replay.py --out outputs                    # best, static and nested
+  python replay.py --out outputs                    # best, static, nested (and nested_rolling if run)
   python replay.py --out outputs --which nested
   python replay.py --out outputs --which best --template "<template name>"
   python main.py --replay all                       # run, then replay in one go
@@ -60,12 +62,17 @@ from portfolio import close_after_ruin
 from strategy import StrategyTemplate, annualized_sharpe, set_annualization, set_hedge_share, RESEARCH_EQUITY
 from walkforward import window_backtest
 
-MANIFEST_VERSION = 1
+MANIFEST_VERSION = 2
+# versions load_run reads: 1 had no rolling-lookback check (no `nested_rolling`
+# block), and replays as before
+READABLE_VERSIONS = (1, 2)
 MANIFEST = "run.json"
 DATA_FILE = "data.csv"
 PORTFOLIO_RETURNS = "portfolio_returns.csv"
 SELECTED_RETURNS = "selected_returns.csv"
-TARGETS = ("best", "static", "nested")
+TARGETS = ("best", "static", "nested", "nested_rolling")
+# the nested targets, by the manifest block (and portfolio_returns.csv column) they read
+NESTED_TARGETS = ("nested", "nested_rolling")
 REPLAY_DIR = "replay"
 _DATA_KEY = "replay"      # the one asset in the worker pool's data dict
 
@@ -119,8 +126,17 @@ def _window_record(w: dict) -> dict:
     )
 
 
-def run_manifest(df: pd.DataFrame, results: dict, port: dict, nested: dict, fam: dict, args, cfg: dict) -> dict:
-    """Everything a replay needs, as a plain dict (see `save_run`)."""
+def _nested_block(nested: dict) -> dict:
+    return dict(sharpe=nested["sharpe"], n_bars=int(len(nested["portfolio_returns"])),
+                selections=[dict(period_start=s["period_start"], selected=list(s["selected"]),
+                                 weights=dict(s["weights"])) for s in nested["selections"]])
+
+
+def run_manifest(df: pd.DataFrame, results: dict, port: dict, nested: dict, fam: dict, args, cfg: dict,
+                 nested_rolling: dict | None = None) -> dict:
+    """Everything a replay needs, as a plain dict (see `save_run`). The
+    rolling-lookback check (`pipeline.build_rolling_nested`), when it ran,
+    is a `nested_rolling` block shaped like `nested` plus its lookback."""
     csv = getattr(args, "csv", None)
     data = dict(
         source="csv" if csv else ("yfinance" if args.real else "synthetic"),
@@ -139,6 +155,9 @@ def run_manifest(df: pd.DataFrame, results: dict, port: dict, nested: dict, fam:
         for name, res in results.items()
     }
     static_r = port["portfolio_returns"]
+    extra = {}
+    if nested_rolling is not None:
+        extra["nested_rolling"] = dict(_nested_block(nested_rolling), lookback_bars=nested_rolling["lookback_bars"])
     return dict(
         schema_version=MANIFEST_VERSION, created=pd.Timestamp.now().isoformat(),
         data=data, config=dict(cfg), initial_equity=RESEARCH_EQUITY,
@@ -150,31 +169,36 @@ def run_manifest(df: pd.DataFrame, results: dict, port: dict, nested: dict, fam:
         boundaries=list(first["boundaries"]),
         static=dict(selected=list(port["selected"]), weights=port["weights"].to_dict(),
                     sharpe=annualized_sharpe(static_r) if len(static_r) > 2 else 0.0, n_bars=int(len(static_r))),
-        nested=dict(sharpe=nested["sharpe"], n_bars=int(len(nested["portfolio_returns"])),
-                    selections=[dict(period_start=s["period_start"], selected=list(s["selected"]),
-                                     weights=dict(s["weights"])) for s in nested["selections"]]),
+        nested=_nested_block(nested),
         templates=templates,
+        **extra,
     )
 
 
 def _needed_templates(manifest: dict) -> list:
     names = [manifest["best_template"]] + list(manifest["static"]["selected"])
-    for s in manifest["nested"]["selections"]:
-        names += list(s["selected"])
+    for key in NESTED_TARGETS:
+        for s in (manifest.get(key) or {}).get("selections", []):
+            names += list(s["selected"])
     return list(dict.fromkeys(n for n in names if n in manifest["templates"]))
 
 
-def save_run(out_dir: str, df: pd.DataFrame, results: dict, port: dict, nested: dict, fam: dict, args, cfg: dict) -> dict:
+def save_run(out_dir: str, df: pd.DataFrame, results: dict, port: dict, nested: dict, fam: dict, args, cfg: dict,
+             nested_rolling: dict | None = None) -> dict:
     """Write the manifest, the bars, and the return series the replay checks
     against, into `out_dir`. Returns the manifest."""
     os.makedirs(out_dir, exist_ok=True)
-    manifest = run_manifest(df, results, port, nested, fam, args, cfg)
+    manifest = run_manifest(df, results, port, nested, fam, args, cfg, nested_rolling=nested_rolling)
     with open(os.path.join(out_dir, MANIFEST), "w", encoding="utf-8") as f:
         json.dump(_jsonable(manifest), f, indent=1)
     # %.17g round-trips every double; pandas' default writer does too but the
     # reader needs float_precision="round_trip" (see load_run), stated once here
     df.to_csv(os.path.join(out_dir, DATA_FILE), float_format="%.17g")
-    pd.DataFrame({"static": port["portfolio_returns"], "nested": nested["portfolio_returns"]}).to_csv(
+    series = {"static": port["portfolio_returns"], "nested": nested["portfolio_returns"]}
+    if nested_rolling is not None:
+        series["nested_rolling"] = nested_rolling["portfolio_returns"]
+    # outer-aligned on the dates: each column is read back with dropna (replay_target)
+    pd.DataFrame(series).to_csv(
         os.path.join(out_dir, PORTFOLIO_RETURNS), float_format="%.17g", index_label="date")
     sel = {n: results[n]["oos_returns"] for n in _needed_templates(manifest) if len(results[n]["oos_returns"])}
     (pd.DataFrame(sel) if sel else pd.DataFrame()).to_csv(
@@ -230,8 +254,9 @@ def load_run(out_dir: str) -> dict:
         raise FileNotFoundError(f"{path} not found: run main.py first (it writes the run manifest)")
     with open(path, encoding="utf-8") as f:
         m = json.load(f)
-    if m.get("schema_version") != MANIFEST_VERSION:
-        raise ValueError(f"{path}: schema version {m.get('schema_version')}, this code reads {MANIFEST_VERSION}")
+    if m.get("schema_version") not in READABLE_VERSIONS:
+        raise ValueError(f"{path}: schema version {m.get('schema_version')}, this code reads "
+                         f"{', '.join(map(str, READABLE_VERSIONS))}")
     aware = _tz_aware(m)
     data_path = os.path.join(out_dir, m["data"].get("file", DATA_FILE))
     if os.path.exists(data_path):
@@ -246,8 +271,9 @@ def load_run(out_dir: str) -> dict:
         for w in spec["windows"]:
             for k in ("train_start", "train_end", "test_start", "test_end"):
                 w[k] = _stamp(w[k], aware)
-    for s in m["nested"]["selections"]:
-        s["period_start"] = _stamp(s["period_start"], aware)
+    for key in NESTED_TARGETS:
+        for s in (m.get(key) or {}).get("selections", []):
+            s["period_start"] = _stamp(s["period_start"], aware)
     m["boundaries"] = [_stamp(b, aware) for b in m["boundaries"]]
     templates = {name: template_from_dict(spec["template"]) for name, spec in m["templates"].items()}
     return dict(
@@ -379,12 +405,20 @@ def _window_of(run: dict, name: str, period_start: pd.Timestamp) -> int | None:
     return None
 
 
-def _nested_periods(run: dict) -> list:
-    """[(selection, window index k)] with k the boundary window of the period
-    (the same window for every template on the same bars)."""
+def available_targets(run: dict) -> list:
+    """The targets this run can replay: every one but `nested_rolling` when
+    the rolling-lookback check did not run (it was off, infeasible, or the
+    run predates it)."""
+    return [t for t in TARGETS if t != "nested_rolling" or run["manifest"].get("nested_rolling")]
+
+
+def _nested_periods(run: dict, key: str = "nested") -> list:
+    """[(selection, window index k)] of the nested block `key` ('nested' or
+    'nested_rolling'), with k the boundary window of the period (the same
+    window for every template on the same bars)."""
     first = next(iter(run["manifest"]["templates"]))
     out = []
-    for s in run["manifest"]["nested"]["selections"]:
+    for s in run["manifest"][key]["selections"]:
         k = _window_of(run, first, s["period_start"])
         if k is None:
             raise ValueError(f"nested period {s['period_start']} matches no walk-forward window")
@@ -432,8 +466,11 @@ def replay_target(run: dict, which: str, pool=None, *, template: str | None = No
                    windows=[c for n in names for c in per[n]["windows"]],
                    sharpe_stored=m["static"]["sharpe"],
                    n_trades_stored=sum(m["templates"][n]["n_trades_oos"] for n in names))
-    elif which == "nested":
-        periods = _nested_periods(run)
+    elif which in NESTED_TARGETS:
+        if not m.get(which):
+            raise ValueError(f"this run has no {which!r} block: the rolling-lookback check was off or "
+                             "infeasible, or the run predates it (main.py --nested-lookback)")
+        periods = _nested_periods(run, which)
         pairs = list(dict.fromkeys((n, _window_of(run, n, s["period_start"])) for s, _ in periods for n in s["selected"]))
         done = _run_jobs(run, pairs, pool, log_orders)
         parts, trades, orders, checks, names, n_stored = [], [], [], [], [], 0
@@ -455,14 +492,14 @@ def replay_target(run: dict, which: str, pool=None, *, template: str | None = No
                 n_stored += w["n_trades"]
                 names.append(n)
             parts.append(block)
-        stored = stored_port["nested"].dropna() if "nested" in stored_port else pd.Series(dtype=float)
+        stored = stored_port[which].dropna() if which in stored_port else pd.Series(dtype=float)
         # the book is closed once its curve reaches zero or below, as the
         # research closed it (portfolio.close_after_ruin): the bars after that
         # within the period are 0, whatever the selected templates earned
         res = dict(which=which, names=list(dict.fromkeys(names)), returns=close_after_ruin(_stitch(parts)),
                    stored=stored,
                    trades=_concat(trades), orders=_concat(orders), windows=checks,
-                   sharpe_stored=m["nested"]["sharpe"], n_trades_stored=n_stored)
+                   sharpe_stored=m[which]["sharpe"], n_trades_stored=n_stored)
     else:
         raise ValueError(f"unknown target {which!r}: one of {TARGETS}")
     res.setdefault("folder", which)
@@ -590,7 +627,7 @@ def _verdict_line(res: dict, folder: str) -> str:
     diff = ("empty target (nothing selected)" if c["empty"] else
             f"max |return diff| {c['max_abs_return_diff']:.1e}" if c["stored_series"] else
             "no stored series (Sharpe and trades only)")
-    return (f"  {status} {res['which']:<7} Sharpe replayed {c['sharpe_replayed']:.4f} vs stored {c['sharpe_stored']:.4f}, "
+    return (f"  {status} {res['which']:<14} Sharpe replayed {c['sharpe_replayed']:.4f} vs stored {c['sharpe_stored']:.4f}, "
             f"{diff}, trades {c['n_trades_replayed']} vs {c['n_trades_stored']}, "
             f"{len(res['names'])} template(s), {len(res['windows'])} window(s) -> {folder}{os.sep}")
 
@@ -598,15 +635,22 @@ def _verdict_line(res: dict, folder: str) -> str:
 def replay_run(out_dir: str, which="all", *, template: str | None = None, jobs: int = 1,
                orders: bool = True, verbose: bool = True) -> dict:
     """Replay the targets of the run in `out_dir` and write their files.
-    `which`: one of TARGETS, "all", or a list. Returns {target: result}."""
-    targets = list(TARGETS) if which == "all" or which is None else ([which] if isinstance(which, str) else list(which))
-    if "all" in targets:
-        targets = list(TARGETS)
+    `which`: one of TARGETS, "all", or a list. "all" is every target the run
+    has (`available_targets`: nested_rolling only when its check ran); a
+    target named explicitly that the run lacks is an error. Returns {target: result}."""
+    targets = ["all"] if which == "all" or which is None else ([which] if isinstance(which, str) else list(which))
     for t in targets:
-        if t not in TARGETS:
+        if t not in TARGETS and t != "all":
             raise ValueError(f"unknown target {t!r}: one of {TARGETS} or 'all'")
     t0 = time.time()
     run = load_run(out_dir)
+    if "all" in targets:
+        targets = available_targets(run)
+    missing = [t for t in targets if t not in available_targets(run)]
+    if missing:
+        # refused before any target is replayed and written, not halfway through
+        raise ValueError(f"this run has no {missing[0]!r} block: the rolling-lookback check was off or "
+                         "infeasible, or the run predates it (main.py --nested-lookback)")
     if verbose:
         d = run["manifest"]["data"]
         print(f"Replaying {', '.join(targets)} of {out_dir}{os.sep}: {d['n_bars']} bars of "
@@ -631,7 +675,8 @@ def parse_args(argv=None):
     p.add_argument("--out", default="outputs", help="the run's output folder (main.py --out)")
     p.add_argument("--which", nargs="+", default=["all"], choices=list(TARGETS) + ["all"],
                    help="best = the top-Sharpe template, static = the static portfolio, nested = the nested "
-                        "walk-forward portfolio")
+                        "walk-forward portfolio (the headline), nested_rolling = its rolling-lookback robustness "
+                        "check (when the run made one); all = every target the run has")
     p.add_argument("--template", default=None, help="replay this template as the 'best' target instead")
     p.add_argument("--jobs", type=int, default=1)
     p.add_argument("--no-orders", action="store_true", help="trades only, skip the order log")

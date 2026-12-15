@@ -284,7 +284,8 @@ class RunReplayTests(unittest.TestCase):
         best = out["family"]["best_template"]
         expect = dict(best=out["results"][best]["summary"]["oos_sharpe"],
                       static=annualized_sharpe(out["portfolio"]["portfolio_returns"]),
-                      nested=out["nested"]["sharpe"])
+                      nested=out["nested"]["sharpe"], nested_rolling=out["nested_rolling"]["sharpe"])
+        self.assertEqual(set(self.rep), set(R.TARGETS), "a default run makes the rolling check, so 'all' replays it")
         for which, r in self.rep.items():
             c = r["check"]
             self.assertTrue(c["ok"], (which, c))
@@ -404,8 +405,9 @@ class RunReplayTests(unittest.TestCase):
                 for w in spec["windows"]:
                     for k in ("train_start", "train_end", "test_start", "test_end"):
                         w[k] = aware(w[k])
-            for sel in m["nested"]["selections"]:
-                sel["period_start"] = aware(sel["period_start"])
+            for key in R.NESTED_TARGETS:
+                for sel in m[key]["selections"]:
+                    sel["period_start"] = aware(sel["period_start"])
             m["boundaries"] = [aware(b) for b in m["boundaries"]]
             m["data"]["first"], m["data"]["last"] = aware(m["data"]["first"]), aware(m["data"]["last"])
             with open(os.path.join(copy, R.MANIFEST), "w", encoding="utf-8") as f:
@@ -424,6 +426,83 @@ class RunReplayTests(unittest.TestCase):
                 self.assertEqual(r["check"]["max_abs_return_diff"], 0.0, which)
         finally:
             shutil.rmtree(copy, ignore_errors=True)
+
+
+class RollingReplayTests(unittest.TestCase):
+    """The rolling-lookback check's curve is a replay target like the others
+    (`nested_rolling`), and a run saved before it existed (schema version 1)
+    still loads and replays its own targets."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix="replay-rolling-")
+        cls.out = _quiet(M.main, BASE + ["--out", cls.dir])
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.dir, ignore_errors=True)
+
+    # 11.
+    def test_the_rolling_curve_replays_to_the_last_digit(self):
+        rolling = self.out["nested_rolling"]
+        with open(os.path.join(self.dir, R.MANIFEST), encoding="utf-8") as f:
+            m = json.load(f)
+        self.assertEqual(m["schema_version"], 2)
+        self.assertEqual(m["nested_rolling"]["lookback_bars"], 300)
+        self.assertEqual(len(m["nested_rolling"]["selections"]), len(rolling["selections"]))
+        names = {n for s in rolling["selections"] for n in s["selected"]}
+        self.assertTrue(names <= set(pd.read_csv(os.path.join(self.dir, R.SELECTED_RETURNS), index_col=0).columns))
+        res = _quiet(R.replay_run, self.dir, "nested_rolling")["nested_rolling"]
+        self.assertTrue(res["check"]["ok"], res["check"])
+        self.assertEqual(res["check"]["max_abs_return_diff"], 0.0)
+        pd.testing.assert_series_equal(res["returns"], rolling["portfolio_returns"], check_names=False, check_freq=False)
+        self.assertAlmostEqual(res["check"]["sharpe_replayed"], rolling["sharpe"], places=12)
+        self.assertTrue(os.path.exists(os.path.join(self.dir, R.REPLAY_DIR, "nested_rolling", "trades.csv")))
+
+    # 12.
+    def test_a_version_1_run_still_loads_and_replays(self):
+        copy = tempfile.mkdtemp(prefix="replay-v1-")
+        try:
+            for f in (R.DATA_FILE, R.SELECTED_RETURNS):
+                shutil.copy(os.path.join(self.dir, f), copy)
+            with open(os.path.join(self.dir, R.MANIFEST), encoding="utf-8") as f:
+                m = json.load(f)
+            m["schema_version"] = 1
+            del m["nested_rolling"]
+            with open(os.path.join(copy, R.MANIFEST), "w", encoding="utf-8") as f:
+                json.dump(m, f)
+            pr = pd.read_csv(os.path.join(self.dir, R.PORTFOLIO_RETURNS), index_col=0, float_precision="round_trip")
+            pr.drop(columns="nested_rolling").to_csv(os.path.join(copy, R.PORTFOLIO_RETURNS), float_format="%.17g")
+            run = R.load_run(copy)
+            self.assertEqual(R.available_targets(run), ["best", "static", "nested"])
+            rep = _quiet(R.replay_run, copy, "all")
+            self.assertEqual(list(rep), ["best", "static", "nested"])
+            for which, r in rep.items():
+                self.assertTrue(r["check"]["ok"], (which, r["check"]))
+            with self.assertRaisesRegex(ValueError, "no 'nested_rolling' block"):
+                _quiet(R.replay_run, copy, "nested_rolling")
+            # refused before anything is written, not after the targets listed first
+            shutil.rmtree(os.path.join(copy, R.REPLAY_DIR), ignore_errors=True)
+            with self.assertRaisesRegex(ValueError, "no 'nested_rolling' block"):
+                _quiet(R.replay_run, copy, ["nested", "nested_rolling"])
+            self.assertFalse(os.path.exists(os.path.join(copy, R.REPLAY_DIR, "nested")))
+            m["schema_version"] = 99
+            with open(os.path.join(copy, R.MANIFEST), "w", encoding="utf-8") as f:
+                json.dump(m, f)
+            with self.assertRaisesRegex(ValueError, "schema version 99"):
+                R.load_run(copy)
+        finally:
+            shutil.rmtree(copy, ignore_errors=True)
+
+    def test_a_run_with_the_check_off_has_no_rolling_target(self):
+        d = tempfile.mkdtemp(prefix="replay-off-")
+        try:
+            _quiet(M.main, BASE + ["--nested-lookback", "off", "--out", d])
+            rep = _quiet(R.replay_run, d, "all")
+            self.assertEqual(list(rep), ["best", "static", "nested"])
+            self.assertTrue(all(r["check"]["ok"] for r in rep.values()))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 class EmptyPortfolioTests(unittest.TestCase):
