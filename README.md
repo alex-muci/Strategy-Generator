@@ -101,15 +101,16 @@ Outputs land in `./outputs/` (or `--out DIR`):
 
 | file | what it shows |
 |---|---|
-| `equity_curves.png` | every template's OOS curve (grey), the selected ones, the static portfolio (black), the **nested walk-forward portfolio** (red dashed) and **buy & hold** of the same asset over the same bars (dotted) |
+| `equity_curves.png` | every template's OOS curve (grey), the selected ones, the static portfolio (black), the **nested walk-forward portfolio** (red dashed, the headline), its rolling-lookback robustness check (orange dotted) and **buy & hold** of the same asset over the same bars (dotted) |
 | `template_ranking.png/.csv` | every template ranked by OOS Sharpe, with WFE, % profitable windows, Pardo pass, CPCV mean and P(CPCV<0); red line = expected max Sharpe of that many noise trials, dotted line = buy & hold Sharpe |
 | `cpcv_distribution.png` | for each finalist, the distribution of Sharpe over all combinatorial-CV paths vs. the single walk-forward path |
 | `pbo.png` | CSCV logit histogram (Probability of Backtest Overfitting) and OOS-vs-IS degradation for the whole family |
 | `wfa_matrix_*.png` | Pardo's walk-forward matrix (train x test lengths) for the top finalist |
+| `nested_lookback_check.png` | the headline nested portfolio against the same selection on a rolling lookback (`--nested-lookback`), with the selection overlap and the return gap per period; only when the check ran |
 | `correlation_heatmap.png` | correlation of qualifying templates' OOS returns |
 | `selected_windows.csv` | per-window chosen parameters and IS/OOS stats of the finalists |
-| `run.json`, `data.csv`, `portfolio_returns.csv`, `selected_returns.csv` | the run, recorded for a replay (see below): every template with its per-window parameters, the two portfolios' selections and weights, the exact bars used, the series to check against |
-| `replay/<target>/` | written by `python replay.py` (or `--replay`): the orders and trades behind the best template, the static portfolio and the nested portfolio, each verified against the run |
+| `run.json`, `data.csv`, `portfolio_returns.csv`, `selected_returns.csv` | the run, recorded for a replay (see below): every template with its per-window parameters, the portfolios' selections and weights (the rolling-lookback check's too), the exact bars used, the series to check against |
+| `replay/<target>/` | written by `python replay.py` (or `--replay`): the orders and trades behind the best template, the static portfolio, the nested portfolio and its rolling-lookback check, each verified against the run |
 | `report.md` | written summary with all the numbers, including the **buy & hold benchmark**: Sharpe, CAGR and drawdown of simply holding the asset over the same OOS bars, the nested portfolio's beta and correlation to it and its information ratio (what is left after the asset's own drift is removed), and how many templates beat holding at all |
 
 ### Replaying a run: the orders and trades behind the numbers
@@ -118,7 +119,7 @@ The report quotes three curves -- the best template, the static portfolio and
 the nested walk-forward portfolio -- and `replay.py` shows what they traded:
 
 ```bash
-python replay.py --out outputs                     # best, static and nested
+python replay.py --out outputs                     # best, static, nested (and nested_rolling when the run made it)
 python replay.py --out outputs --which nested --jobs 4
 python replay.py --out outputs --which best --template "TR-don-stop-chan-noreg-noV-noB"   # any template of the run
 python main.py --real SPY --replay all             # run, then replay, in one go
@@ -1262,6 +1263,21 @@ of those.
   only over the walk-forward windows that had ended by then. That curve is
   out-of-sample with respect to both the parameters and the selection,
   and it is the only portfolio number in the report worth quoting.
+- **Rolling-lookback check** (`--nested-lookback`, default `train`): the
+  same nested selection re-run so that each re-selection sees only the last
+  `--train` bars of OOS history (`off` to skip it, or a number of bars) --
+  the returns, and only the walk-forward windows that lie entirely inside
+  that lookback as evidence. Everything else (candidates, filters, method,
+  weights, boundaries, ruin rule) is the same. It is reported next to the
+  headline, never instead of it: a table of both curves, their turnover and
+  selection overlap, the Sharpe difference with a paired block-bootstrap
+  interval and a fixed sentence reading it (lookback-insensitive,
+  time-varying edge, or persistent edge). The headline stays the expanding
+  version whichever scores better: switching after the fact would be one
+  more selection over the OOS history. The lookback must hold 3 whole test
+  windows (`3 x --test` bars) and at least 60 bars, or the check is
+  skipped with a warning. It is
+  `main.py` only; the dashboard keeps the headline selection.
 
 On the default synthetic data (mostly noise) the toolkit says so: PBO
 about 0.6, Reality Check p about 0.95, DSR far below 0.95, and the

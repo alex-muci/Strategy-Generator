@@ -224,6 +224,128 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(b["buy_hold"]["n_bars"], len(rets))
 
 
+class RollingLookbackRunTests(unittest.TestCase):
+    """The rolling-lookback robustness check end to end: on by default, next
+    to (never instead of) the headline nested portfolio, whose text is the
+    same with the check on or off."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.on_dir, cls.off_dir, cls.short_dir = (tempfile.mkdtemp(prefix=f"rolling-{k}-") for k in ("on", "off", "short"))
+        cls.on = _main(BASE + ["--jobs", "1", "--no-matrix", "--out", cls.on_dir])
+        cls.off = _main(BASE + ["--jobs", "1", "--no-matrix", "--nested-lookback", "off", "--out", cls.off_dir])
+        cls.short_out = io.StringIO()
+        with contextlib.redirect_stdout(cls.short_out):
+            cls.short = M.main(BASE + ["--jobs", "1", "--no-matrix", "--nested-lookback", "250", "--out", cls.short_dir])
+        read = lambda d: open(os.path.join(d, "report.md"), encoding="utf-8").read()
+        cls.text_on, cls.text_off, cls.text_short = read(cls.on_dir), read(cls.off_dir), read(cls.short_dir)
+
+    @classmethod
+    def tearDownClass(cls):
+        for d in (cls.on_dir, cls.off_dir, cls.short_dir):
+            shutil.rmtree(d, ignore_errors=True)
+
+    @staticmethod
+    def _lines(text, *prefixes):
+        return [l for l in text.splitlines() if l.startswith(prefixes)]
+
+    # 8. on by default, beside the headline
+    def test_the_default_run_reports_the_check_beside_the_headline(self):
+        rolling, check = self.on["nested_rolling"], self.on["lookback_check"]
+        self.assertEqual(rolling["lookback_bars"], 300)          # --train
+        self.assertIsNone(self.on["nested"]["lookback_bars"])
+        self.assertTrue(rolling["portfolio_returns"].index.equals(self.on["nested"]["portfolio_returns"].index))
+        t = self.text_on
+        self.assertIn("### Robustness check: rolling lookback (300 bars)", t)
+        self.assertIn(check["interpretation"], t)
+        self.assertIn("nested_lookback_check.png", t)
+        self.assertTrue(os.path.getsize(os.path.join(self.on_dir, "nested_lookback_check.png")) > 0)
+        row = self._lines(t, "| nested portfolio, rolling 300 (robustness) |")
+        self.assertEqual(len(row), 1)
+        self.assertNotIn("**", row[0], "the rolling row must never be bold")
+        self.assertIn("| period start | expanding: templates | rolling: templates | overlap |", t)
+        self.assertIn("- Rolling-lookback check:", t)
+        self.assertNotIn("honest", "".join(self._lines(t, "| nested portfolio, rolling", "For context only")))
+
+    def test_the_headline_is_byte_identical_with_the_check_on_or_off(self):
+        head = ("- Static selection:", "- Nested walk-forward selection:", "| **nested portfolio** |",
+                "The honest portfolio Sharpe", "| static portfolio |", "| buy and hold |")
+        self.assertTrue(self._lines(self.text_off, "- Nested walk-forward selection:"))
+        self.assertEqual(self._lines(self.text_on, *head), self._lines(self.text_off, *head))
+        pd.testing.assert_series_equal(self.on["nested"]["portfolio_returns"], self.off["nested"]["portfolio_returns"],
+                                       check_exact=True)
+        self.assertEqual(self.on["benchmark"]["nested"], self.off["benchmark"]["nested"])
+
+    # 9. off: nothing of it
+    def test_off_reports_and_draws_nothing_of_it(self):
+        self.assertIsNone(self.off["nested_rolling"])
+        self.assertIsNone(self.off["lookback_check"])
+        self.assertIsNone(self.off["benchmark"]["nested_rolling"])
+        t = self.text_off
+        for absent in ("Robustness check", "rolling lookback", "Rolling-lookback", "nested portfolio, rolling",
+                       "nested_lookback_check.png"):
+            self.assertNotIn(absent, t)
+        self.assertIn("Re-selection log (period start -> templates):", t)
+        self.assertFalse(os.path.exists(os.path.join(self.off_dir, "nested_lookback_check.png")))
+        with open(os.path.join(self.off_dir, "run.json"), encoding="utf-8") as f:
+            self.assertNotIn("nested_rolling", json.load(f))
+        self.assertNotIn("nested_rolling", pd.read_csv(os.path.join(self.off_dir, "portfolio_returns.csv")).columns)
+
+    def test_an_infeasible_lookback_warns_and_says_so_in_the_report(self):
+        self.assertIsNone(self.short["nested_rolling"])
+        self.assertIn("WARNING: rolling check not run: lookback 250 bars cannot hold MIN_WINDOWS=3 test windows "
+                      "of 100 bars", self.short_out.getvalue())
+        self.assertIn("### Robustness check: rolling lookback (250 bars)", self.text_short)
+        self.assertIn("Rolling check not run: lookback 250 bars cannot hold", self.text_short)
+        self.assertEqual(self._lines(self.text_short, "| nested portfolio, rolling"), [])
+        self.assertFalse(os.path.exists(os.path.join(self.short_dir, "nested_lookback_check.png")))
+
+    def test_no_nested_period_means_nothing_to_compare(self):
+        """700 bars at train 300 / test 100 leave 4 boundaries, none past the
+        minimum history: the report used to print a table of NaNs and a verdict."""
+        d = tempfile.mkdtemp(prefix="rolling-none-")
+        try:
+            out = _main(BASE[:BASE.index("--bars")] + ["--bars", "700"] + BASE[BASE.index("--bars") + 2:]
+                        + ["--jobs", "1", "--no-matrix", "--out", d])
+            self.assertEqual(len(out["nested"]["portfolio_returns"]), 0)
+            self.assertIsNone(out["nested_rolling"])
+            self.assertIsNone(out["lookback_check"])
+            text = open(os.path.join(d, "report.md"), encoding="utf-8").read()
+            self.assertIn("Rolling check not run: there is no nested period to compare", text)
+            self.assertNotIn("nan", text.split("### Robustness check")[1].split("## Benchmark")[0])
+            with open(os.path.join(d, "run.json"), encoding="utf-8") as f:
+                self.assertNotIn("nested_rolling", json.load(f))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_replaying_a_check_that_will_not_run_fails_before_the_run(self):
+        for flag in (["--nested-lookback", "off"], ["--nested-lookback", "250"]):
+            with mock.patch.object(M, "evaluate_slots") as ev, self.assertRaises(SystemExit) as e:
+                _main(BASE + ["--jobs", "1", "--replay", "nested_rolling"] + flag)
+            ev.assert_not_called()
+            self.assertIn("--replay nested_rolling", str(e.exception))
+
+    def test_a_run_without_the_check_removes_an_earlier_chart(self):
+        d = tempfile.mkdtemp(prefix="rolling-stale-")
+        try:
+            png = os.path.join(d, "nested_lookback_check.png")
+            _main(BASE + ["--jobs", "1", "--no-matrix", "--out", d])
+            self.assertTrue(os.path.exists(png))
+            _main(BASE + ["--jobs", "1", "--no-matrix", "--nested-lookback", "off", "--out", d])
+            self.assertFalse(os.path.exists(png), "a chart of an earlier run survived in the same --out")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_the_console_prints_the_check(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            M._print_benchmark(self.on["benchmark"], M.parse_args(BASE), "synthetic", self.on["lookback_check"])
+        line = [l for l in out.getvalue().splitlines() if "rolling-300 check" in l]
+        self.assertEqual(len(line), 1)
+        self.assertIn("90% CI [", line[0])
+        self.assertIn("overlap", line[0])
+
+
 class ParallelTests(unittest.TestCase):
     def test_a_pool_run_gives_the_same_numbers(self):
         """--jobs 2 must reproduce --jobs 1: the results come back in any order
@@ -411,9 +533,13 @@ class ParseArgsTests(unittest.TestCase):
         self.assertEqual((a.cost_bps, a.risk_pct, a.max_leverage), (tpl.cost_bps, tpl.risk_pct, tpl.max_leverage))
         self.assertEqual((a.vol_target, a.vol_target_n), (tpl.vol_target, tpl.vol_target_n))
         self.assertEqual(a.vol_target, 0.0, "the vol target is opt-in")
+        self.assertEqual(a.nested_lookback, "train", "the rolling-lookback check is on by default")
+        self.assertEqual(M.parse_args(["--nested-lookback", "off"]).nested_lookback, "off")
+        self.assertEqual(M.parse_args(["--nested-lookback", "250"]).nested_lookback, 250)
 
     def test_bad_choices_are_rejected(self):
-        for argv in (["--family", "nope"], ["--interval", "2h"], ["--metric", "sortino"], ["--sides", "up"]):
+        for argv in (["--family", "nope"], ["--interval", "2h"], ["--metric", "sortino"], ["--sides", "up"],
+                     ["--nested-lookback", "0"], ["--nested-lookback", "all"]):
             with self.assertRaises(SystemExit):
                 M.parse_args(argv)
 
@@ -608,6 +734,29 @@ class BenchmarkMathTests(_RestoresAnnualization):
         self.assertIsNone(b["static"])
         self.assertIsNone(b["nested"])
         self.assertIsNone(b["buy_hold_nested_period"])
+
+    def test_the_rolling_check_is_measured_on_the_headline_s_bars(self):
+        bh = pd.Series(self.rng.normal(0.0004, 0.01, 504), index=self.idx)
+        rets = pd.DataFrame({"good": bh * 0.2 + 0.001, "other": bh * -0.1 + 0.0005})
+        port = dict(portfolio_returns=rets["good"])
+        nested = dict(portfolio_returns=rets["good"].iloc[200:])
+        rolling = dict(portfolio_returns=rets["other"].iloc[200:])
+        b = P.benchmark_stats(bh, rets, port, nested, nested_rolling=rolling)
+        self.assertAlmostEqual(b["nested_rolling"]["sharpe"], S.annualized_sharpe(rets["other"].iloc[200:]))
+        self.assertAlmostEqual(b["nested_rolling"]["beta"], -0.1, places=6)
+        for k in ("cagr", "max_dd", "corr", "info_ratio", "n_bars"):
+            self.assertIn(k, b["nested_rolling"])
+        # the same bars as the headline: the same benchmark period
+        self.assertIs(b["buy_hold_nested_rolling_period"], b["buy_hold_nested_period"])
+        # without the check (or with an empty one): no rolling row; the rest unchanged
+        for r in (None, dict(portfolio_returns=pd.Series(dtype=float))):
+            c = P.benchmark_stats(bh, rets, port, nested, nested_rolling=r)
+            self.assertIsNone(c["nested_rolling"])
+            self.assertIsNone(c["buy_hold_nested_rolling_period"])
+            self.assertEqual(c["nested"], b["nested"])
+        # a rolling curve on other bars gets its own benchmark period
+        other = P.benchmark_stats(bh, rets, port, nested, nested_rolling=dict(portfolio_returns=rets["other"].iloc[300:]))
+        self.assertEqual(other["buy_hold_nested_rolling_period"]["n_bars"], 204)
 
     def test_cscv_partitions(self):
         self.assertEqual([P.cscv_partitions_for(t) for t in (100, 1599, 1600, 5000)], [8, 8, 16, 16])

@@ -39,6 +39,8 @@ from walkforward import summarize_walk_forward
 # (pipeline.build_portfolios passes them to both)
 MIN_TRADES = 10
 MIN_WINDOWS = 3
+# the OOS history a nested re-selection needs before it picks anything
+MIN_HIST_BARS = 60
 
 
 def returns_frame(wfa_results: dict) -> pd.DataFrame:
@@ -210,18 +212,36 @@ def trade_count_proxy(rets: pd.DataFrame) -> pd.Series:
     return (active & ~active.shift(1, fill_value=False)).sum()
 
 
+def _ruined(r: pd.Series) -> bool:
+    """Whether the account behind a return stream went to zero or below."""
+    return bool(len(r)) and bool(compound(r.to_numpy()).min() <= 0.0)
+
+
 def _causal_filter(cands: list, hist: pd.DataFrame, windows: dict, start, min_trades: int,
-                   min_windows: int, require_pardo: bool, min_wfe) -> list:
+                   min_windows: int, require_pardo: bool, min_wfe, *,
+                   hist_start=None, full_hist: pd.DataFrame | None = None) -> list:
     """The static filter (trades, live windows, Pardo, WFE) with every number
     recomputed from the walk-forward windows whose OOS period ENDED before
-    `start`, and the OOS returns up to then."""
+    `start`, and the OOS returns `hist` up to then.
+
+    `hist_start` (a rolling lookback, see walk_forward_portfolio): only the
+    windows whose OOS period lies entirely inside the lookback -- it STARTED
+    at or after `hist_start` -- count, so the trade, window and WFE evidence
+    describes the same bars as the returns in `hist`. A window half outside
+    would contribute trades that are not in `hist`. A ruin is an account
+    state, not evidence: it is read off `full_hist` (all the OOS history so
+    far), so an account closed before the lookback stays closed."""
     keep = []
     for c in cands:
-        past = [w for w in windows.get(c, []) if w.get("test_end") is not None and w["test_end"] < start]
+        past = [w for w in windows.get(c, []) if w.get("test_end") is not None and w["test_end"] < start
+                and (hist_start is None or w["test_start"] >= hist_start)]
         s = summarize_walk_forward(past, hist[c])
         if s["n_trades_oos"] < min_trades or s["n_live_windows"] < min_windows:
             continue
-        if s["oos_max_drawdown"] <= -1.0:      # ruined so far: a closed account (see _qualifying)
+        if hist_start is None:
+            if s["oos_max_drawdown"] <= -1.0:      # ruined so far: a closed account (see _qualifying)
+                continue
+        elif _ruined((hist if full_hist is None else full_hist)[c]):
             continue
         if require_pardo and not s["pardo_pass"]:
             continue
@@ -248,6 +268,7 @@ def walk_forward_portfolio(
     min_windows: int = 0,
     require_pardo: bool = False,
     min_wfe: float | None = None,
+    lookback_bars: int | None = None,
 ) -> dict:
     """Nested walk-forward of the PORTFOLIO SELECTION itself.
 
@@ -270,21 +291,43 @@ def walk_forward_portfolio(
                         SO FAR, and optionally Pardo's criteria / a min WFE
                         (see select_portfolio). Counts accumulate, so early
                         blocks face a stricter bar than the full-history filter.
+
+    The lookback:
+      lookback_bars     None (default): every re-selection sees ALL the OOS
+                        history so far (an expanding lookback, the headline).
+                        An int L: only its last L bars -- the Sharpe filter,
+                        the subset selection and the weights use those bars,
+                        and the window evidence only the windows whose OOS
+                        period lies entirely inside them (`_causal_filter`).
+                        A robustness check of how much the result depends on
+                        old history; everything else is the same. While the
+                        history so far is at most L bars the two coincide.
+                        At least MIN_HIST_BARS, so that both lookbacks skip
+                        the same (too short) boundaries and cover the same bars.
+
+    Each `selections` entry records the period start, what was selected with
+    which weights, and the history the choice saw (`hist_start`, `n_hist_bars`).
     """
+    if lookback_bars is not None:
+        if isinstance(lookback_bars, bool) or int(lookback_bars) != lookback_bars or lookback_bars < MIN_HIST_BARS:
+            raise ValueError(f"lookback_bars must be None or an integer >= {MIN_HIST_BARS}, not {lookback_bars!r}")
+        lookback_bars = int(lookback_bars)
     boundaries = sorted(set(boundaries))
     parts, log = [], []
     for j in range(min_history_windows, len(boundaries)):
         start = boundaries[j]
         end = boundaries[j + 1] if j + 1 < len(boundaries) else None
-        hist = rets.loc[: start - pd.Timedelta(nanoseconds=1)]
-        if len(hist) < 60:
+        full = rets.loc[: start - pd.Timedelta(nanoseconds=1)]
+        hist = full if lookback_bars is None else full.iloc[-lookback_bars:]
+        if len(hist) < MIN_HIST_BARS:
             continue
+        seen = dict(period_start=start, hist_start=hist.index[0], n_hist_bars=int(len(hist)))
         block = rets.loc[start:end] if end is None else rets.loc[start: end - pd.Timedelta(nanoseconds=1)]
         if parts and compound(pd.concat(parts).to_numpy())[-1] <= 0.0:
             # the book went to zero or below in an earlier period: it is closed
             # (close_after_ruin), nothing is selected again
             parts.append(pd.Series(0.0, index=block.index))
-            log.append(dict(period_start=start, selected=[], weights={}, ruined=True))
+            log.append(dict(seen, selected=[], weights={}, ruined=True))
             continue
         sharpes = hist.apply(annualized_sharpe)
         ok = sharpes >= min_sharpe
@@ -292,17 +335,19 @@ def walk_forward_portfolio(
             ok &= trade_count_proxy(hist) >= min_trades_proxy
         cands = list(sharpes.index[ok])
         if windows is not None:
-            cands = _causal_filter(cands, hist, windows, start, min_trades, min_windows, require_pardo, min_wfe)
+            rolling = dict(hist_start=hist.index[0], full_hist=full) if lookback_bars is not None else {}
+            cands = _causal_filter(cands, hist, windows, start, min_trades, min_windows, require_pardo, min_wfe,
+                                   **rolling)
         sel = select_subset(hist, cands, method, max_strategies, corr_ceiling)
         if not sel or block.empty:
             parts.append(pd.Series(0.0, index=block.index))
-            log.append(dict(period_start=start, selected=[], weights={}))
+            log.append(dict(seen, selected=[], weights={}))
             continue
         w = portfolio_weights(hist[sel], weighting)
         parts.append((block[sel] * w).sum(axis=1))
         # the weights as applied (unrounded): a replay of the period must reproduce
         # the block's return to the last digit, not to three
-        log.append(dict(period_start=start, selected=sel, weights=w.to_dict()))
+        log.append(dict(seen, selected=sel, weights=w.to_dict()))
 
     port = close_after_ruin(pd.concat(parts)) if parts else pd.Series(dtype=float)
     return dict(
@@ -311,4 +356,35 @@ def walk_forward_portfolio(
                           if len(port) else pd.Series(dtype=float)),
         selections=log,
         sharpe=annualized_sharpe(port) if len(port) > 2 else 0.0,
+        lookback_bars=lookback_bars,
     )
+
+
+# --------------------------------------------------------------------------
+# comparing two selection logs (the rolling-lookback robustness check)
+# --------------------------------------------------------------------------
+
+def selection_turnover(prev: dict, new: dict) -> float:
+    """Half the L1 distance between two books' weights {name: weight}, cash
+    included as a leg of its own (1 - the sum of the weights): 0 = the same
+    book, 1 = a full replacement. Cash -> book and book -> cash are 1, cash ->
+    cash is 0."""
+    names = set(prev) | set(new)
+    moved = sum(abs(float(new.get(n, 0.0)) - float(prev.get(n, 0.0))) for n in names)
+    cash = abs((1.0 - sum(map(float, new.values()))) - (1.0 - sum(map(float, prev.values()))))
+    return 0.5 * (moved + cash)
+
+
+def turnover_per_reselection(selections: list) -> list:
+    """`selection_turnover` from each period's book to the next one's: one
+    number per re-selection after the first (the first build is not a change)."""
+    sels = sorted(selections, key=lambda s: s["period_start"])
+    return [selection_turnover(a["weights"], b["weights"]) for a, b in zip(sels, sels[1:])]
+
+
+def selection_overlap(a, b) -> float:
+    """Jaccard overlap |A & B| / |A | B| of two selected sets; 1 when both are cash."""
+    a, b = set(a), set(b)
+    if not a and not b:
+        return 1.0
+    return len(a & b) / len(a | b)

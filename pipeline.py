@@ -29,16 +29,19 @@ import pandas as pd
 from data import load_yfinance
 from generator import param_grid_for, FAMILIES
 from live import drop_forming_bar
-from portfolio import select_portfolio, walk_forward_portfolio, MIN_TRADES, MIN_WINDOWS
+from portfolio import (
+    select_portfolio, walk_forward_portfolio, MIN_TRADES, MIN_WINDOWS, MIN_HIST_BARS,
+    turnover_per_reselection, selection_overlap,
+)
 from robustness import (
     cscv_pbo, deflated_sharpe_ratio, min_backtest_length, bootstrap_sharpe_pvalue,
-    reality_check, effective_n_trials, merge_block_stats, evaluate_template,
+    reality_check, effective_n_trials, merge_block_stats, evaluate_template, bootstrap_sharpe_difference,
 )
 from strategy import (
     annualized_sharpe, max_drawdown, periods_per_year, set_periods_per_year, compound,
     periods_per_year_for_interval, infer_annualization, irregular_bars, annualization_of, set_annualization,
     sessions_per_year, session_cut_minutes, current_annualization, session_starts, session_frame, observations_per_year,
-    elapsed_years,
+    elapsed_years, observations,
     SIDES, HEDGE_SHARE, HEDGE_SHARES, set_hedge_share,
 )
 from walkforward import matrix_cells, matrix_row, matrix_frame
@@ -544,6 +547,19 @@ def family_diagnostics(results: dict, rets: pd.DataFrame, n_boot: int = 1000) ->
     )
 
 
+def _nested_kwargs(results: dict, args) -> dict:
+    """The arguments of the nested walk-forward selection, built once: the
+    headline (expanding) portfolio and the rolling-lookback check differ in
+    `lookback_bars` only, and must not be able to drift apart in anything else."""
+    return dict(
+        boundaries=next(iter(results.values()))["boundaries"],
+        min_sharpe=args.min_sharpe, max_strategies=args.max_strategies,
+        corr_ceiling=args.corr_ceiling, method=args.select_method, weighting=args.weighting,
+        windows={n: r.get("windows", []) for n, r in results.items()},
+        min_trades=MIN_TRADES, min_windows=MIN_WINDOWS, require_pardo=args.require_pardo,
+    )
+
+
 def build_portfolios(results: dict, rets: pd.DataFrame, args) -> tuple[dict, dict]:
     """(static selection on the full OOS history, nested walk-forward selection).
     Both apply the same candidate filter; the nested one recomputes its trade,
@@ -554,14 +570,171 @@ def build_portfolios(results: dict, rets: pd.DataFrame, args) -> tuple[dict, dic
         corr_ceiling=args.corr_ceiling, require_pardo=args.require_pardo,
         method=args.select_method, weighting=args.weighting,
     )
-    boundaries = next(iter(results.values()))["boundaries"]
-    nested = walk_forward_portfolio(
-        rets, boundaries, min_sharpe=args.min_sharpe, max_strategies=args.max_strategies,
-        corr_ceiling=args.corr_ceiling, method=args.select_method, weighting=args.weighting,
-        windows={n: r.get("windows", []) for n, r in results.items()},
-        min_trades=MIN_TRADES, min_windows=MIN_WINDOWS, require_pardo=args.require_pardo,
-    )
+    nested = walk_forward_portfolio(rets, **_nested_kwargs(results, args))
     return port, nested
+
+
+# --------------------------------------------------------------------------
+# the rolling-lookback robustness check of the nested selection
+# --------------------------------------------------------------------------
+
+NESTED_LOOKBACK_DEFAULT = "train"
+
+
+def parse_nested_lookback(value: str):
+    """`--nested-lookback`: 'train' (the training window's length), 'off', or a
+    positive number of bars."""
+    v = str(value).strip().lower()
+    if v in ("train", "off"):
+        return v
+    try:
+        n = int(v)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected 'train', 'off' or a number of bars, got {value!r}")
+    if n <= 0:
+        raise argparse.ArgumentTypeError(f"a lookback must be a positive number of bars, got {n}")
+    return n
+
+
+def nested_lookback_bars(args) -> int | None:
+    """The rolling check's lookback L in bars, or None when it is off."""
+    v = getattr(args, "nested_lookback", "off")
+    if v == "off" or v is None:
+        return None
+    return int(args.train) if v == "train" else int(v)
+
+
+def nested_lookback_issue(lookback: int | None, test_bars: int) -> str | None:
+    """Why a rolling lookback of `lookback` bars cannot run, or None. Its
+    window evidence counts only the test windows that lie entirely inside the
+    lookback (`portfolio._causal_filter`): floor(L / test) of them, since the
+    windows tile the OOS history and every period starts on a boundary. Below
+    MIN_WINDOWS of them every period would be cash, which is not a result."""
+    if lookback is None:
+        return None
+    if lookback < MIN_HIST_BARS:
+        return (f"rolling check not run: lookback {lookback} bars is below the {MIN_HIST_BARS} bars "
+                "of history a re-selection needs")
+    if lookback // test_bars < MIN_WINDOWS:
+        return (f"rolling check not run: lookback {lookback} bars cannot hold MIN_WINDOWS={MIN_WINDOWS} "
+                f"test windows of {test_bars} bars (needs at least {MIN_WINDOWS * test_bars})")
+    return None
+
+
+def build_rolling_nested(results: dict, rets: pd.DataFrame, args) -> dict | None:
+    """The nested walk-forward selection with a rolling lookback of
+    `--nested-lookback` bars: the same arguments as the headline one in
+    `build_portfolios`, plus `lookback_bars`. A robustness check, never the
+    headline. None when the check is off, or infeasible (a warning is printed)."""
+    lookback = nested_lookback_bars(args)
+    if lookback is None:
+        return None
+    issue = nested_lookback_issue(lookback, args.test)
+    if issue:
+        print(f"WARNING: {issue}")
+        return None
+    return walk_forward_portfolio(rets, **_nested_kwargs(results, args), lookback_bars=lookback)
+
+
+ROLLING_TEXT_INSENSITIVE = ("Lookback-insensitive: the result does not depend on how much history the "
+                            "selection uses.")
+ROLLING_TEXT_BETTER = ("The templates' edge looks time-varying: recent history selected better. The headline "
+                       "stays the expanding version, chosen before the run; treat the gap as a warning about "
+                       "regime dependence, not as a reason to switch.")
+ROLLING_TEXT_WORSE = ("The edge looks persistent: a shorter lookback only added estimation noise and turnover.")
+ROLLING_TEXT_UNTESTED = ("Not tested: no bootstrap resamples (--n-boot 0), so the gap between the two curves has "
+                         "no interval and is not read either way.")
+ROLLING_TURNOVER_WARN = 1.5     # rolling / expanding mean turnover above which the report warns
+
+
+def _book_stats(nested: dict) -> dict:
+    sels = nested["selections"]
+    turn = turnover_per_reselection(sels)
+    r = nested["portfolio_returns"]
+    eq = nested["portfolio_equity"]
+    return curve_stats(r) | dict(
+        final_equity=float(eq.iloc[-1]) if len(eq) else np.nan,
+        n_reselections=len(sels),
+        n_cash=sum(1 for s in sels if not s["selected"]),
+        turnover_mean=float(np.mean(turn)) if turn else np.nan,
+        turnover_max=float(np.max(turn)) if turn else np.nan,
+        turnover=turn,
+        mean_names=float(np.mean([len(s["selected"]) for s in sels])) if sels else 0.0,
+    )
+
+
+def selection_diagnostics(nested: dict, nested_rolling: dict, test_bars: int | None = None,
+                          n_boot: int = 2000, seed: int = 0, ci: float = 0.90) -> dict:
+    """The rolling-lookback check against the headline: per curve its stats,
+    re-selections, cash periods, turnover and mean names held; between the
+    two the selection overlap per period, the per-bar return correlation, the
+    Sharpe difference (rolling minus expanding) with a paired block-bootstrap
+    interval (blocks of about one test window), where the two first part, and
+    the fixed interpretation sentence. Not a ranking of the two: the headline
+    is fixed in advance."""
+    exp, rol = nested["selections"], nested_rolling["selections"]
+    by_start = {s["period_start"]: s for s in rol}
+    periods = []
+    for a in exp:
+        b = by_start.get(a["period_start"])
+        if b is None:
+            continue
+        periods.append(dict(
+            period_start=a["period_start"], expanding=list(a["selected"]), rolling=list(b["selected"]),
+            overlap=selection_overlap(a["selected"], b["selected"]),
+            identical=set(a["selected"]) == set(b["selected"]),
+            lookback_binds=b.get("n_hist_bars") != a.get("n_hist_bars"),
+            n_hist_expanding=a.get("n_hist_bars"), n_hist_rolling=b.get("n_hist_bars"),
+        ))
+    # each curve's turnover INTO this period's book (none for the first)
+    for key, sels in (("turnover_expanding", exp), ("turnover_rolling", rol)):
+        t = dict(zip([s["period_start"] for s in sorted(sels, key=lambda s: s["period_start"])[1:]],
+                     turnover_per_reselection(sels)))
+        for p in periods:
+            p[key] = t.get(p["period_start"], np.nan)
+
+    ra, rb = nested["portfolio_returns"], nested_rolling["portfolio_returns"]
+    common = ra.index.intersection(rb.index)
+    xa, xb = ra.reindex(common), rb.reindex(common)
+    corr = (float(np.corrcoef(xa, xb)[0, 1]) if len(common) > 2 and xa.std() > 0 and xb.std() > 0
+            else np.nan)
+    # blocks of about one test window, counted in the bootstrap's observations
+    # (sessions on intraday data, bars otherwise)
+    n_obs = len(observations(xa)[0]) if len(common) else 0
+    block = max(1.0, float(test_bars) * n_obs / len(common)) if test_bars and len(common) else 20.0
+    boot = bootstrap_sharpe_difference(xb, xa, n_boot=n_boot, mean_block=block, seed=seed, ci=ci)
+    if not (np.isfinite(boot["lo"]) and np.isfinite(boot["hi"])):
+        verdict, text = "untested", ROLLING_TEXT_UNTESTED
+    elif boot["lo"] > 0:
+        verdict, text = "rolling_better", ROLLING_TEXT_BETTER
+    elif boot["hi"] < 0:
+        verdict, text = "rolling_worse", ROLLING_TEXT_WORSE
+    else:
+        verdict, text = "insensitive", ROLLING_TEXT_INSENSITIVE
+    e, r = _book_stats(nested), _book_stats(nested_rolling)
+    te, tr = e["turnover_mean"], r["turnover_mean"]
+    turnover_warning = bool(np.isfinite(tr) and tr > 0 and
+                            (not np.isfinite(te) or te == 0 or tr > ROLLING_TURNOVER_WARN * te))
+    binds = [p["period_start"] for p in periods if p["lookback_binds"]]
+    differ = [p["period_start"] for p in periods
+              if not p["identical"] or _weights_of(exp, p["period_start"]) != _weights_of(rol, p["period_start"])]
+    return dict(
+        lookback_bars=nested_rolling.get("lookback_bars"),
+        expanding=e, rolling=r, periods=periods,
+        mean_overlap=float(np.mean([p["overlap"] for p in periods])) if periods else np.nan,
+        share_identical=float(np.mean([p["identical"] for p in periods])) if periods else np.nan,
+        corr=corr, sharpe_diff=boot, verdict=verdict, interpretation=text,
+        turnover_warning=turnover_warning,
+        first_lookback_binds=binds[0] if binds else None,
+        first_divergence=differ[0] if differ else None,
+    )
+
+
+def _weights_of(selections: list, start) -> dict:
+    for s in selections:
+        if s["period_start"] == start:
+            return dict(s["weights"])
+    return {}
 
 
 def finalist_stats(results: dict, selected: list, fam: dict, n_boot: int = 1000) -> dict:
@@ -655,7 +828,7 @@ def benchmark_curve(r: pd.Series, additive: bool = False) -> pd.Series:
 
 
 def benchmark_stats(bh_returns: pd.Series, rets: pd.DataFrame, port: dict, nested: dict,
-                    kind: str = BENCH_BUY_HOLD) -> dict:
+                    kind: str = BENCH_BUY_HOLD, nested_rolling: dict | None = None) -> dict:
     """Buy-and-hold over the same out-of-sample bars (or, for an instrument
     that trades through zero, holding one unit: `benchmark_returns`), and the
     two portfolios measured against it. `kind` names which.
@@ -666,7 +839,13 @@ def benchmark_stats(bh_returns: pd.Series, rets: pd.DataFrame, port: dict, neste
     own rule, 1 % of equity per trade unless a vol target is set, so their
     CAGR can be on a different scale); beta says how much of a
     portfolio is just the asset's own drift, and the information ratio how
-    much is left once that is removed."""
+    much is left once that is removed.
+
+    `nested_rolling` (the rolling-lookback check, `build_rolling_nested`) is
+    measured the same way into `nested_rolling`. It covers the same bars as
+    the headline nested curve (walk_forward_portfolio skips the same short
+    boundaries under both lookbacks), so it shares `buy_hold_nested_period`;
+    should that ever not hold, `buy_hold_nested_rolling_period` is its own."""
     bh = bh_returns.reindex(rets.index).fillna(0.0)
     additive = kind == BENCH_ONE_UNIT
     tpl_sharpes = rets.apply(annualized_sharpe)
@@ -683,6 +862,7 @@ def benchmark_stats(bh_returns: pd.Series, rets: pd.DataFrame, port: dict, neste
         # session (additive), not compounded like a return
         n_templates_beat_bh=int(((tpl_sharpes > buy_hold["sharpe"]) & rets.ne(0.0).any()).sum()),
         static=None, nested=None, buy_hold_nested_period=None,
+        nested_rolling=None, buy_hold_nested_rolling_period=None,
     )
     pr = port["portfolio_returns"]
     if len(pr) > 2:
@@ -691,4 +871,10 @@ def benchmark_stats(bh_returns: pd.Series, rets: pd.DataFrame, port: dict, neste
     if len(nr) > 2:
         out["nested"] = curve_stats(nr) | against_benchmark(nr, bh)
         out["buy_hold_nested_period"] = curve_stats(bh.reindex(nr.index).fillna(0.0), additive)
+    if nested_rolling is not None and len(nested_rolling["portfolio_returns"]) > 2:
+        rr = nested_rolling["portfolio_returns"]
+        out["nested_rolling"] = curve_stats(rr) | against_benchmark(rr, bh)
+        out["buy_hold_nested_rolling_period"] = (
+            out["buy_hold_nested_period"] if rr.index.equals(nr.index)
+            else curve_stats(bh.reindex(rr.index).fillna(0.0), additive))
     return out

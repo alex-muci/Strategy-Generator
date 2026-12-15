@@ -49,6 +49,8 @@ from pipeline import (
     family_diagnostics, build_portfolios, finalist_stats, benchmark_stats, benchmark_returns, instrument_text,
     benchmark_curve, _costed, BENCH_BUY_HOLD, add_research_args, parse_instrument_map, instrument_of,
     annualization_text, window_sessions_note,
+    build_rolling_nested, selection_diagnostics, parse_nested_lookback, nested_lookback_bars, nested_lookback_issue,
+    NESTED_LOOKBACK_DEFAULT, ROLLING_TURNOVER_WARN,
 )
 from portfolio import returns_frame
 from replay import save_run, replay_run, TARGETS as REPLAY_TARGETS
@@ -78,8 +80,16 @@ def parse_args(argv=None):
     p.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     p.add_argument("--out", default="outputs")
     p.add_argument("--replay", default=None, choices=list(REPLAY_TARGETS) + ["all"],
-                   help="after the run, replay the best template / static portfolio / nested portfolio from "
-                        "the saved run, verify it and write its orders and trades to OUT/replay/ (replay.py)")
+                   help="after the run, replay the best template / static portfolio / nested portfolio (or its "
+                        "rolling-lookback check) from the saved run, verify it and write its orders and trades to "
+                        "OUT/replay/ (replay.py)")
+    # main.py only: the dashboard's research keeps the headline selection alone
+    p.add_argument("--nested-lookback", type=parse_nested_lookback, default=NESTED_LOOKBACK_DEFAULT,
+                   metavar="{train,off,BARS}",
+                   help="robustness check only; the headline nested portfolio always uses all OOS history so far. "
+                        "Re-run the nested selection seeing only the last BARS bars of OOS history ('train' = "
+                        "--train bars, the default; 'off' = no check) and report it next to the headline. "
+                        "--anchored still only affects the parameter optimization")
     return p.parse_args(argv)
 
 
@@ -108,6 +118,13 @@ def main(argv=None) -> dict:
     """Run the pipeline; returns what it computed (results, portfolios,
     diagnostics) so it can be driven from a script or a test."""
     args = parse_args(argv)
+    if args.replay == "nested_rolling":
+        lookback = nested_lookback_bars(args)
+        if lookback is None:
+            raise SystemExit("--replay nested_rolling: the rolling-lookback check is off (--nested-lookback off)")
+        issue = nested_lookback_issue(lookback, args.test)
+        if issue:
+            raise SystemExit(f"--replay nested_rolling: {issue}")
     t0 = time.time()
     os.makedirs(args.out, exist_ok=True)
 
@@ -185,7 +202,9 @@ def main(argv=None) -> dict:
     with worker_pool(args.jobs, {asset: df}, cfg) as pool:
         out = _run(df, asset, templates, pool, args, cfg)
     print(f"\nTotal runtime {time.time() - t0:.1f}s. Outputs in {os.path.join(args.out, '')}")
-    if args.replay:
+    if args.replay == "nested_rolling" and out["nested_rolling"] is None:
+        print("\nNOTE: --replay nested_rolling skipped: the run has no nested period, so no rolling-lookback check")
+    elif args.replay:
         print()
         out["replay"] = replay_run(args.out, args.replay, jobs=args.jobs)
     return out
@@ -228,6 +247,13 @@ def _run(df, asset, templates, pool, args, cfg=None) -> dict:
 
     # ---- 4. portfolio: static selection, then nested walk-forward selection ----
     port, nested = build_portfolios(results, rets, args)
+    # ---- the robustness check: the same nested selection on a rolling lookback ----
+    nested_rolling = build_rolling_nested(results, rets, args)
+    if nested_rolling is not None and len(nested["portfolio_returns"]) <= 2:
+        nested_rolling = None          # no nested period at all: nothing to compare (the report says so)
+    check = None
+    if nested_rolling is not None:
+        check = selection_diagnostics(nested, nested_rolling, test_bars=args.test, n_boot=args.n_boot)
 
     # ---- finalists: bootstrap p-value, DSR, walk-forward matrix ----
     finalists = finalist_diagnostics(results, port, fam, args, pool)
@@ -235,14 +261,17 @@ def _run(df, asset, templates, pool, args, cfg=None) -> dict:
     # ---- the benchmark nobody optimized: holding the asset over the same bars ----
     ins = instrument_of(cfg or eval_config(args, args.interval), asset)
     kind, bh = benchmark_returns(df, ins["point_value"], margin_per_unit=ins["margin_per_unit"])
-    bench = benchmark_stats(bh, rets, port, nested, kind=kind)
-    _print_benchmark(bench, args, asset)
+    bench = benchmark_stats(bh, rets, port, nested, kind=kind, nested_rolling=nested_rolling)
+    _print_benchmark(bench, args, asset, check)
 
-    _report(df, results, port, nested, fam, finalists, bench, args, asset)
+    _report(df, results, port, nested, fam, finalists, bench, args, asset,
+            nested_rolling=nested_rolling, check=check)
     # what a replay needs (replay.py): templates and per-window params, the
     # selections and weights, the bars, the series to check against
-    save_run(args.out, df, results, port, nested, fam, args, cfg or eval_config(args, args.interval))
+    save_run(args.out, df, results, port, nested, fam, args, cfg or eval_config(args, args.interval),
+             nested_rolling=nested_rolling)
     return dict(results=results, returns=rets, family=fam, portfolio=port, nested=nested,
+                nested_rolling=nested_rolling, lookback_check=check,
                 finalists=finalists, benchmark=bench)
 
 
@@ -279,7 +308,7 @@ def _print_family(fam: dict) -> None:
           f"(have {fam['years_available']:.1f}y OOS)")
 
 
-def _print_benchmark(b: dict, args, asset: str | None = None) -> None:
+def _print_benchmark(b: dict, args, asset: str | None = None, check: dict | None = None) -> None:
     asset = asset or args.real or "synthetic series"
     print(f"\nBenchmark: {b.get('kind', BENCH_BUY_HOLD)} {asset} over the same OOS bars: Sharpe {b['buy_hold']['sharpe']:.2f}, "
           f"CAGR {b['buy_hold']['cagr']:.1%}, max DD {b['buy_hold']['max_dd']:.1%}; "
@@ -289,6 +318,11 @@ def _print_benchmark(b: dict, args, asset: str | None = None) -> None:
         print(f"  nested walk-forward portfolio Sharpe {n['sharpe']:.2f} vs {b.get('kind', BENCH_BUY_HOLD)} {bhn['sharpe']:.2f} "
               f"over the nested period; beta {n['beta']:.2f}, corr {n['corr']:.2f}, "
               f"information ratio {n['info_ratio']:.2f}")
+    if b.get("nested_rolling") and check:
+        d = check["sharpe_diff"]
+        ci = f"{d['ci']:.0%} CI [{d['lo']:.2f}, {d['hi']:.2f}]" if d["n_boot"] else "no CI"
+        print(f"  nested rolling-{check['lookback_bars']} check: Sharpe {b['nested_rolling']['sharpe']:.2f} "
+              f"(diff {d['diff']:+.2f}, {ci}), overlap {check['mean_overlap']:.0%}")
 
 
 def finalist_diagnostics(results, port, fam, args, pool) -> dict:
@@ -319,7 +353,118 @@ def _safe_filename(name: str) -> str:
 # reporting
 # --------------------------------------------------------------------------
 
-def _report(df, results, port, nested, fam, finalists, bench, args, asset: str | None = None):
+NESTED_HEADLINE_LABEL = "PORTFOLIO (nested walk-forward selection, all OOS history - headline)"
+# thinner and lighter than the headline's red dashed 3.0, so the hierarchy shows
+ROLLING_STYLE = dict(linewidth=2.0, color="darkorange", linestyle=":")
+LOOKBACK_CHECK_PNG = "nested_lookback_check.png"
+
+
+def _rolling_label(lookback) -> str:
+    return f"PORTFOLIO (nested, rolling {lookback}-bar lookback - robustness check)"
+
+
+def _num(x, fmt="{:.2f}") -> str:
+    return fmt.format(x) if x is not None and np.isfinite(x) else "-"
+
+
+def _date(t) -> str:
+    return str(pd.Timestamp(t).date()) if t is not None else "never"
+
+
+def _rolling_section(args, nested_rolling, check) -> list:
+    """The report's robustness-check subsection: the rolling-lookback nested
+    selection next to the headline, or one line saying why it did not run."""
+    lookback = nested_lookback_bars(args)
+    if lookback is None:
+        return []
+    L = [f"\n### Robustness check: rolling lookback ({lookback} bars)\n\n"]
+    if check is None:
+        why = (nested_lookback_issue(lookback, args.test)
+               or "rolling check not run: there is no nested period to compare (too little OOS history)")
+        return L + [f"{why[0].upper()}{why[1:]}.\n"]
+    e, r, d = check["expanding"], check["rolling"], check["sharpe_diff"]
+    L.append(f"The same nested selection (same candidates, filters, selection method, weights, boundaries and ruin "
+             f"rule) re-run so that each re-selection sees only the last {lookback} bars of OOS history -- returns "
+             "and the walk-forward windows that lie entirely inside them -- instead of all of it. It is NOT the "
+             "headline: the expanding version was fixed as the headline before the run, and choosing the "
+             "better-scoring of two curves after the fact would be one more selection step over the OOS history. "
+             "It shows how much the result depends on how much history the selection uses.\n\n")
+    L.append("| curve | Sharpe | CAGR | max DD | final equity | re-selections | cash periods | turnover mean / max | mean names |\n")
+    L.append("|---|---|---|---|---|---|---|---|---|\n")
+    for label, x in (("expanding, all OOS history (headline)", e), (f"rolling {lookback} bars (robustness)", r)):
+        L.append(f"| {label} | {x['sharpe']:.2f} | {x['cagr']:.1%} | {x['max_dd']:.1%} | ${x['final_equity']:,.0f} | "
+                 f"{x['n_reselections']} | {x['n_cash']} | {_num(x['turnover_mean'])} / {_num(x['turnover_max'])} | "
+                 f"{x['mean_names']:.1f} |\n")
+    L.append(f"\n- Sharpe difference, rolling minus expanding: {d['diff']:+.2f} "
+             + (f"({d['ci']:.0%} paired stationary block-bootstrap interval [{d['lo']:+.2f}, {d['hi']:+.2f}], "
+                f"{d['n_boot']} resamples, mean block {d['mean_block']:.0f} observations)\n" if d["n_boot"] else
+                "(no bootstrap interval: --n-boot 0)\n"))
+    L.append(f"- Per-bar return correlation of the two curves: {_num(check['corr'])}\n")
+    L.append(f"- Selection overlap (Jaccard) per period: mean {check['mean_overlap']:.2f}; identical selections in "
+             f"{check['share_identical']:.0%} of periods\n")
+    L.append(f"- The lookback first binds (shorter than the history so far) at {_date(check['first_lookback_binds'])}; "
+             f"first period whose book differs: {_date(check['first_divergence'])}\n")
+    L.append(f"\n{check['interpretation']}\n")
+    if check["turnover_warning"]:
+        L.append(f"\nThe rolling version turns its book over more than {ROLLING_TURNOVER_WARN:g}x as much as the "
+                 "headline. Neither nested curve charges switching costs, so the rolling one is the more exposed.\n")
+    L.append(f"\nChart: {LOOKBACK_CHECK_PNG}\n")
+    return L
+
+
+def _plot_lookback_check(nested, nested_rolling, check, bench, out) -> None:
+    """Both nested curves and the benchmark over the nested period (top), and
+    per period the selection overlap and the rolling-minus-expanding period
+    return (bottom)."""
+    ra, rb = nested["portfolio_returns"], nested_rolling["portfolio_returns"]
+    fig, (ax, bx) = plt.subplots(2, 1, figsize=(12, 7.5), sharex=True, gridspec_kw=dict(height_ratios=[2.2, 1]))
+    ax.plot(ra.index, compound(ra.to_numpy()), linewidth=3.0, color="red", linestyle="--", label=NESTED_HEADLINE_LABEL)
+    ax.plot(rb.index, compound(rb.to_numpy()), **ROLLING_STYLE, label=_rolling_label(check["lookback_bars"]))
+    additive = bench.get("additive", False)
+    bh = benchmark_curve(bench["returns"].reindex(ra.index).fillna(0.0), additive)
+    kind = bench.get("kind", BENCH_BUY_HOLD)
+    if len(bh) > 1:
+        ax.plot(bh.index, bh.values, linewidth=1.5, color="#444444", linestyle=":",
+                label=f"{kind}" + (" (one unit, additive)" if additive else ""))
+    for p in check["periods"]:
+        ax.axvline(p["period_start"], color="grey", alpha=0.15, linewidth=0.8)
+    if check["first_divergence"] is not None:
+        t = pd.Timestamp(check["first_divergence"])
+        y = float(pd.Series(compound(rb.to_numpy()), index=rb.index).asof(t)) if len(rb) else 1.0
+        ax.plot([t], [y], marker="o", color="darkorange", markersize=8, linestyle="none",
+                label=f"first different book ({t.date()})")
+    ax.set_ylabel("Growth of 1.0 over the nested period")
+    ax.set_title(f"Nested selection: expanding lookback (HEADLINE) vs rolling {check['lookback_bars']}-bar "
+                 "lookback (robustness check only)")
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=7, loc="upper left")
+
+    starts = [pd.Timestamp(p["period_start"]) for p in check["periods"]]
+    ends = starts[1:] + [ra.index[-1]] if len(ra) else starts
+    widths = [max((e - s).total_seconds() / 86400.0 * 0.8, 1e-3) for s, e in zip(starts, ends)]
+    bx.bar(starts, [p["overlap"] for p in check["periods"]], width=widths, align="edge", color="#1f77b4",
+           alpha=0.5, label="selection overlap (Jaccard)")
+    bx.set_ylim(0, 1.05)
+    bx.set_ylabel("overlap")
+    cx = bx.twinx()
+    gap = []
+    for s, e in zip(starts, starts[1:] + [None]):
+        a = ra.loc[s:] if e is None else ra.loc[s: e - pd.Timedelta(nanoseconds=1)]
+        b = rb.loc[s:] if e is None else rb.loc[s: e - pd.Timedelta(nanoseconds=1)]
+        gap.append(float(compound(b.to_numpy())[-1] - compound(a.to_numpy())[-1]) if len(a) and len(b) else 0.0)
+    cx.plot(starts, gap, color="darkorange", marker=".", linewidth=1.2, label="rolling minus expanding period return")
+    cx.axhline(0, color="black", linewidth=0.6)
+    cx.set_ylabel("period return gap")
+    h1, l1 = bx.get_legend_handles_labels()
+    h2, l2 = cx.get_legend_handles_labels()
+    bx.legend(h1 + h2, l1 + l2, fontsize=7, loc="lower left")
+    bx.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out, LOOKBACK_CHECK_PNG), dpi=140)
+    plt.close(fig)
+
+def _report(df, results, port, nested, fam, finalists, bench, args, asset: str | None = None,
+            nested_rolling: dict | None = None, check: dict | None = None):
     asset = asset or args.real or "the asset"
     bench_kind = bench.get("kind", BENCH_BUY_HOLD)
     out = args.out
@@ -358,9 +503,14 @@ def _report(df, results, port, nested, fam, finalists, bench, args, asset: str |
     if len(port["portfolio_equity"]) > 1:
         peq = pd.Series(compound(port["portfolio_returns"].to_numpy()), index=port["portfolio_equity"].index)
         ax.plot(peq.index, peq.values, linewidth=3.0, color="black", label="PORTFOLIO (static selection, in-sample w.r.t. selection)")
+    rolling_ran = nested_rolling is not None and len(nested_rolling["portfolio_equity"]) > 1
     if len(nested["portfolio_equity"]) > 1:
         neq = pd.Series(compound(nested["portfolio_returns"].to_numpy()), index=nested["portfolio_equity"].index)
-        ax.plot(neq.index, neq.values, linewidth=3.0, color="red", linestyle="--", label="PORTFOLIO (nested walk-forward selection)")
+        ax.plot(neq.index, neq.values, linewidth=3.0, color="red", linestyle="--",
+                label=NESTED_HEADLINE_LABEL if rolling_ran else "PORTFOLIO (nested walk-forward selection)")
+    if rolling_ran:
+        req = pd.Series(compound(nested_rolling["portfolio_returns"].to_numpy()), index=nested_rolling["portfolio_equity"].index)
+        ax.plot(req.index, req.values, **ROLLING_STYLE, label=_rolling_label(nested_rolling["lookback_bars"]))
     ax.set_title(f"Out-of-sample walk-forward equity: all templates (grey), selected, portfolios, {bench_kind}")
     ax.grid(alpha=0.3)
     # With a vol target the strategies are sized to the asset's scale, so buy &
@@ -384,10 +534,26 @@ def _report(df, results, port, nested, fam, finalists, bench, args, asset: str |
             ax2.tick_params(axis="y", colors="#444444")
             handles, labels = ax2.get_legend_handles_labels()
     h1, l1 = ax.get_legend_handles_labels()
-    ax.legend(h1 + handles, l1 + labels, fontsize=7, ncol=2, loc="upper left")
+    if rolling_ran:
+        # the portfolios first (static, headline, robustness check), then the
+        # benchmark, then the templates
+        # (on a shared axis the benchmark is one of ax's own lines)
+        lead = [i for i, lab in enumerate(l1) if lab.startswith("PORTFOLIO")]
+        bench_i = [i for i, lab in enumerate(l1) if lab == bh_label]
+        rest = [i for i in range(len(l1)) if i not in lead and i not in bench_i]
+        ordered = ([(h1[i], l1[i]) for i in lead + bench_i] + list(zip(handles, labels))
+                   + [(h1[i], l1[i]) for i in rest])
+        ax.legend([h for h, _ in ordered], [lab for _, lab in ordered], fontsize=7, ncol=2, loc="upper left")
+    else:
+        ax.legend(h1 + handles, l1 + labels, fontsize=7, ncol=2, loc="upper left")
     fig.tight_layout()
     fig.savefig(f"{out}/equity_curves.png", dpi=140)
     plt.close(fig)
+
+    if rolling_ran and check is not None:
+        _plot_lookback_check(nested, nested_rolling, check, bench, out)
+    elif os.path.exists(os.path.join(out, LOOKBACK_CHECK_PNG)):
+        os.remove(os.path.join(out, LOOKBACK_CHECK_PNG))   # an earlier run's, in the same --out: not this run's
 
     # ---- plot 2: correlation heatmap ----
     corr = port["corr_matrix"]
@@ -534,9 +700,22 @@ def _report(df, results, port, nested, fam, finalists, bench, args, asset: str |
         L.append(f"- Nested walk-forward selection: Sharpe **{nested['sharpe']:.2f}**, max drawdown "
                  f"{max_drawdown(compound(nested['portfolio_returns'].to_numpy()), start=1.0):.1%}, final equity ${ne.iloc[-1]:,.0f} "
                  f"({len(nested['selections'])} re-selections). This is the honest number.\n")
-        L.append("\nRe-selection log (period start -> templates):\n\n")
-        for s in nested["selections"]:
-            L.append(f"- {pd.Timestamp(s['period_start']).date()}: {', '.join(s['selected']) or '(cash)'}\n")
+        L.extend(_rolling_section(args, nested_rolling, check))
+        if check is not None:
+            L.append("\nRe-selection log (expanding = the headline, all OOS history so far; rolling = the "
+                     f"{check['lookback_bars']}-bar robustness check; turnover 0 = same book, 1 = full replacement):\n\n")
+            L.append("| period start | expanding: templates | rolling: templates | overlap | turnover (exp / roll) |\n")
+            L.append("|---|---|---|---|---|\n")
+            for p in check["periods"]:
+                L.append(f"| {pd.Timestamp(p['period_start']).date()} | {', '.join(p['expanding']) or '(cash)'} | "
+                         f"{', '.join(p['rolling']) or '(cash)'} | {p['overlap']:.2f} | "
+                         f"{_num(p['turnover_expanding'])} / {_num(p['turnover_rolling'])} |\n")
+        else:
+            L.append("\nRe-selection log (period start -> templates):\n\n")
+            for s in nested["selections"]:
+                L.append(f"- {pd.Timestamp(s['period_start']).date()}: {', '.join(s['selected']) or '(cash)'}\n")
+    elif nested_lookback_bars(args) is not None:
+        L.extend(_rolling_section(args, nested_rolling, check))
 
     b = bench
     L.append(f"\n## Benchmark: {bench_kind} {asset}\n\n")
@@ -582,6 +761,10 @@ def _report(df, results, port, nested, fam, finalists, bench, args, asset: str |
         L.append(f"| {bench_kind} | nested period ({bhn['n_bars']}) | {bhn['sharpe']:.2f} | {bhn['cagr']:.1%} | {bhn['max_dd']:.1%} | 1.00 | 1.00 | - |\n")
         L.append(f"| **nested portfolio** | nested period | **{n['sharpe']:.2f}** | {n['cagr']:.1%} | {n['max_dd']:.1%} | "
                  f"{n['beta']:.2f} | {n['corr']:.2f} | **{n['info_ratio']:.2f}** |\n")
+    if b.get("nested_rolling") and check is not None:
+        r = b["nested_rolling"]
+        L.append(f"| nested portfolio, rolling {check['lookback_bars']} (robustness) | nested period | {r['sharpe']:.2f} | "
+                 f"{r['cagr']:.1%} | {r['max_dd']:.1%} | {r['beta']:.2f} | {r['corr']:.2f} | {r['info_ratio']:.2f} |\n")
     hold = "holding" if bench_kind == BENCH_BUY_HOLD else "holding one unit of"
     L.append(f"\n{b['n_templates_beat_bh']} of {b['n_templates']} templates traded and have a higher OOS Sharpe than {hold} {asset}.\n")
     if b["nested"]:
@@ -594,6 +777,10 @@ def _report(df, results, port, nested, fam, finalists, bench, args, asset: str |
                      "over the same bars. ")
         L.append(f"Beta {n['beta']:.2f} and correlation {n['corr']:.2f} say how much of it is the asset's own drift; "
                  f"the information ratio {n['info_ratio']:.2f} is what is left once that is removed.\n")
+        if b.get("nested_rolling") and check is not None:
+            r, bhr = b["nested_rolling"], b["buy_hold_nested_rolling_period"]
+            L.append(f"For context only, the rolling {check['lookback_bars']}-bar robustness check has a Sharpe of "
+                     f"{r['sharpe']:.2f} against {bench_kind}'s {bhr['sharpe']:.2f} over the same bars.\n")
 
     L.append("\n## How to read this\n\n")
     L.append(f"- {bench_kind.capitalize()}: if the nested portfolio's Sharpe is not above it, the search added nothing; "
@@ -603,8 +790,14 @@ def _report(df, results, port, nested, fam, finalists, bench, args, asset: str |
     L.append("- Reality Check p above 0.05-0.15: the family's best result is consistent with data snooping.\n")
     L.append("- CPCV: a template whose path distribution straddles zero owes its single WFA path to luck.\n")
     L.append("- Pardo: WFE >= 0.5 and a majority of profitable OOS windows are the minimum to consider trading.\n")
+    if check is not None:
+        L.append("- Rolling-lookback check: a large gap between the two nested curves means the result depends on "
+                 "how much history the selection uses. The headline is fixed in advance as the expanding one; do not "
+                 "switch to the better-scoring lookback.\n")
     L.append("\nFiles: equity_curves.png, correlation_heatmap.png, template_ranking.png/.csv, cpcv_distribution.png, "
-             "pbo.png, wfa_matrix_*.png, selected_windows.csv; run.json, data.csv, portfolio_returns.csv and "
+             "pbo.png, wfa_matrix_*.png, selected_windows.csv"
+             + (", nested_lookback_check.png" if check is not None else "") +
+             "; run.json, data.csv, portfolio_returns.csv and "
              "selected_returns.csv record the run for `python replay.py --out DIR` (orders and trades of the best "
              "template and both portfolios, verified against these numbers)\n")
 
